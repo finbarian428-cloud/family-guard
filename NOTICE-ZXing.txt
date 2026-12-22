@@ -1,0 +1,3 @@
+ZXing core 3.5.3 (QR decoder subset, 50 files under src/com/google/zxing)
+Copyright ZXing authors. Licensed under Apache License 2.0; see LICENSE-ZXing.txt.
+Vendored unmodified from Maven Central core-3.5.3-sources.jar.

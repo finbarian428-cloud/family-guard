@@ -1,0 +1,9 @@
+*.apk
+*.idsig
+*.keystore
+*.jks
+build/
+tools/
+.gradle/
+local.properties
+donate-qr.jpg

@@ -1,1 +1,197 @@
-# family-guard
+# 学伴守护 / FamilyGuard
+
+**一台安卓设备，实时看另一台安卓设备正在用什么。**  
+**See what another Android device is using, in real time.**
+
+![监控端首页](screenshots/01-monitor-home.jpg)
+
+> 当前版本：v1.0.0  
+> Current version: v1.0.0  
+> 应用界面目前为简体中文；英文说明主要供开发者和海外用户了解项目。  
+> The app UI is currently in Simplified Chinese. The English section is for developers and international readers.
+
+---
+
+## 中文说明
+
+学伴守护是一款面向家庭的安卓家长守护工具。家长设备作为“监控端”，孩子设备作为“被监控端”；手机和平板都可以承担任一角色，一台监控端可以管理多台被监控端。
+
+它解决的不是“事后统计用了多久”，而是“孩子现在到底在用什么”：当前应用、分屏、小窗、画中画以及可读取的浏览器网址，都会实时显示在家长设备上。
+
+### 功能
+
+- 实时显示当前应用、已用时长、屏幕状态和电量
+- 识别分屏、小窗、画中画中的多个可见应用
+- 在可读取时显示浏览器当前网址或域名
+- 远程关闭应用
+- 黑名单模式：拦截指定应用，包括分屏/小窗中的黑名单应用
+- 白名单模式：只允许选定的学习应用
+- 黑名单/白名单冲突提示与自动二选一
+- 截图巡查：远程查看当前画面，按保留设置自动清理
+- 全屏提醒：预设或自定义内容，孩子确认后返回回执
+- 单应用每日/单次限时，孩子可申请延时
+- 远程休息、番茄钟悬浮倒计时
+- 每日简报与最近 7 天用量
+- 关注应用、新安装应用提醒
+- 扫码加入新设备
+- 加密配置备份与恢复
+- 密码保护、设备管理员防卸载、离线与尝试关闭提醒
+- 局域网优先、互联网加密中转兜底
+- 无需注册账号
+
+### 截图
+
+| 监控端首页 | 管控规则 | 每日简报 |
+|---|---|---|
+| ![监控端首页](screenshots/01-monitor-home.jpg) | ![管控规则](screenshots/02-control-rules.jpg) | ![每日简报](screenshots/03-daily-brief.jpg) |
+
+### 快速开始
+
+1. 在所有设备上安装同一个 APK。
+2. 家长设备选择“监控端”，孩子设备选择“被监控端”。
+3. 按应用内向导设置家庭码、主密码和设备名称；新设备也可以扫描监控端生成的配对二维码加入。
+4. 在被监控端按分步向导开启使用情况访问、无障碍、通知和电池优化白名单，建议开启设备管理员防卸载。
+5. 如系统限制后台运行，请开启自启动，并允许学伴守护后台运行/不受省电策略限制。
+6. 回到监控端确认设备在线，并测试实时应用显示、关闭、提醒和截图巡查。
+
+### 权限说明
+
+| 权限/能力 | 用途 |
+|---|---|
+| 使用情况访问 | 判断当前正在使用的应用 |
+| 无障碍服务 | 发现窗口变化，识别分屏/小窗，退回桌面，显示提醒，截图巡查 |
+| 通知 | 显示守护状态，向家长发送离线和拦截提醒 |
+| 电池优化白名单/自启动 | 防止系统杀掉守护服务 |
+| 设备管理员 | 防止直接卸载；停用前需要家长密码验证 |
+| 网络 | 局域网直连或互联网加密中转 |
+
+### 隐私与连接
+
+- 不需要注册账号，也没有作者运营的用户数据库。
+- 同一 Wi-Fi 下优先局域网直连，不经过服务器。
+- 异地使用时可通过互联网中转；消息使用由家庭码和密码派生的密钥加密，中转服务只能看到密文和必要的连接元数据。
+- 可设置为“仅局域网”，完全不走互联网；代价是离开同一网络后无法远程查看。
+- 截图只传到家长设备，并按应用内保留设置自动清理；家长主动保存到相册的截图除外。
+- 请只在自己有权管理的家庭设备上使用，并让孩子知道守护的存在。不要把家庭码、密码或孩子截图发到公开 Issue 中。
+
+### 局限
+
+- 仅支持安卓；截图巡查通常需要 Android 11 或以上。
+- 不同品牌和系统版本的后台策略不同，需要按向导放行后台运行。
+- 无法阻止关机、断网、恢复出厂设置、安全模式等系统级操作。
+- 应用内部的小程序或网页内容不一定能被单独识别，可结合浏览器网址和截图巡查判断。
+- 互联网中转依赖公共中转服务可用性；局域网直连不受影响。
+- 应用界面目前只有简体中文。
+
+### 捐赠
+
+v1.0.0 不设付费墙。应用“设置”中有“支持开发（自愿捐赠）”入口；捐赠完全自愿，不影响任何功能。
+
+### 反馈问题
+
+提交 Issue 时请提供：
+
+- 设备品牌、型号和安卓版本
+- 监控端与被监控端版本
+- 连接方式：局域网直连或互联网中转
+- 复现步骤和预期结果
+- 已遮挡隐私信息的截图或日志
+
+不要提交家庭码、密码、配对二维码、孩子截图或其他个人隐私。
+
+### 许可证
+
+本项目以 GNU General Public License v3.0（GPL-3.0）开源，见 `LICENSE`。第三方组件 ZXing 以 Apache-2.0 授权，见 `LICENSE-ZXing.txt` 与 `NOTICE-ZXing.txt`。
+
+---
+
+## English
+
+FamilyGuard is an Android parental-guardian tool for families. A parent device acts as the **monitor**, and a child's device acts as the **monitored device**. Phones and tablets can take either role, and one monitor can manage multiple monitored devices.
+
+Instead of only reporting screen time after the fact, FamilyGuard shows what the child is using **right now**: the foreground app, split-screen and floating windows, picture-in-picture, and the browser URL/domain when it can be read.
+
+### Features
+
+- Real-time foreground app, session duration, screen state, and battery level
+- Detection of multiple visible apps in split-screen, floating windows, and picture-in-picture
+- Browser URL/domain reporting when readable
+- Remote app closing
+- Blocklist mode, including blocked apps hidden in split-screen or floating windows
+- Allowlist mode for approved learning apps only
+- Conflict prompts so an app cannot remain on both lists
+- On-demand screenshot check with automatic retention cleanup
+- Full-screen reminders with acknowledgement receipts
+- Per-app daily/session limits and child extension requests
+- Remote rest breaks and a Pomodoro timer with a floating countdown
+- Daily report and 7-day usage trend
+- Watched-app and newly installed app alerts
+- QR-code pairing for new devices
+- Encrypted configuration backup and restore
+- Password protection, device-admin uninstall protection, offline and tamper alerts
+- LAN-first transport with encrypted internet relay fallback
+- No account required
+
+### Screenshots
+
+| Monitor home | Control rules | Daily report |
+|---|---|---|
+| ![Monitor home](screenshots/01-monitor-home.jpg) | ![Control rules](screenshots/02-control-rules.jpg) | ![Daily report](screenshots/03-daily-brief.jpg) |
+
+### Quick start
+
+1. Install the same APK on every device.
+2. Choose **monitor** on the parent device and **monitored device** on the child's device.
+3. Follow the in-app wizard to set a family code, main password, and device name. New devices can also join by scanning a pairing QR code from an existing monitor.
+4. On the monitored device, enable Usage Access, Accessibility, notifications, and battery-optimization exemption. Device-admin uninstall protection is recommended.
+5. If the ROM restricts background apps, allow autostart and unrestricted background activity for FamilyGuard.
+6. Return to the monitor, confirm the device is online, and test live app reporting, remote closing, reminders, and screenshot check.
+
+### Permissions
+
+| Permission/capability | Purpose |
+|---|---|
+| Usage Access | Detect the app currently in use |
+| Accessibility | Detect window changes and split/floating windows, return to Home, show reminders, and capture screenshot checks |
+| Notifications | Show guardian status and send offline/blocking alerts to the parent |
+| Battery exemption/autostart | Prevent the system from killing the guardian service |
+| Device Admin | Prevent direct uninstall; disabling it requires the parent password |
+| Network | LAN direct connection or encrypted internet relay |
+
+### Privacy and transport
+
+- No account is required, and there is no author-operated user database.
+- Devices on the same Wi-Fi connect directly over the LAN whenever possible.
+- For remote use, messages can pass through an internet relay. Payloads are encrypted with a key derived from the family code and password; the relay can see ciphertext and necessary connection metadata, not app names, reminder text, or screenshot contents.
+- A LAN-only mode is available. It avoids internet relay entirely, but remote viewing will not work outside the local network.
+- Screenshot checks are sent to the parent device and cleaned up according to the in-app retention setting, unless the parent explicitly saves one to the gallery.
+- Use FamilyGuard only on family devices you are authorized to manage, and make sure the child knows it is installed. Never post family codes, passwords, pairing QR codes, or screenshots of a child in public issues.
+
+### Limitations
+
+- Android only. Screenshot check generally requires Android 11 or later.
+- Background behavior varies by manufacturer and ROM; follow the in-app setup guidance.
+- FamilyGuard cannot prevent power-off, network disconnection, factory reset, Safe Mode, or other system-level actions.
+- Mini-programs and web content inside another app may not be identified separately.
+- Internet relay depends on the availability of public relay services; LAN direct mode is unaffected.
+- The app UI is currently Simplified Chinese only.
+
+### Donations
+
+Version 1.0.0 has no paywall. The app's Settings page contains an optional donation entry. Donating is entirely voluntary and does not unlock or affect any feature.
+
+### Reporting issues
+
+Please include:
+
+- Device manufacturer, model, and Android version
+- Monitor and monitored-device app versions
+- Transport mode: LAN direct or internet relay
+- Steps to reproduce and expected behavior
+- Screenshots or logs with private information removed
+
+Do not include family codes, passwords, pairing QR codes, screenshots of a child, or other private information.
+
+### License
+
+This project is licensed under the GNU General Public License v3.0 (GPL-3.0); see `LICENSE`. The vendored ZXing component is Apache-2.0; see `LICENSE-ZXing.txt` and `NOTICE-ZXing.txt`.

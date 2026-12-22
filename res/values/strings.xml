@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">学伴守护</string>
+    <string name="accessibility_description">用于实时检测设备当前打开的应用、在家长远程关闭或黑名单拦截时退回桌面，并在家长点“截图巡查”时截取设备当前画面发给家长设备。</string>
+</resources>
