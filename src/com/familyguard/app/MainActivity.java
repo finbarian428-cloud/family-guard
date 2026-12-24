@@ -16,6 +16,7 @@ import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.ContentValues;
+import android.content.pm.ActivityInfo;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
@@ -45,9 +46,12 @@ import android.text.InputType;
 import android.text.TextUtils;
 import android.text.TextWatcher;
 import android.view.Gravity;
+import android.view.KeyEvent;
 import android.view.GestureDetector;
 import android.view.MotionEvent;
 import android.view.ScaleGestureDetector;
+import android.view.SurfaceHolder;
+import android.view.SurfaceView;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
@@ -173,6 +177,25 @@ public class MainActivity extends Activity {
     private TextView tvAppActionNote;
     private Button screenshotButton, shotPageButton, saveShotButton, deleteShotButton;
     private Button messageButton;
+    private Button liveButton;
+    // Live viewer dialog state (null when not watching).
+    private Dialog liveDialog;
+    private ZoomImageView liveZoom;
+    private SurfaceView liveSurface;
+    private String liveViewerMode = LiveStream.MODE_SILENT;
+    private TextView liveTitle, liveMeta;
+    private LinearLayout liveTopBar;
+    private Button liveFullButton;
+    private boolean liveFullscreen;
+    private boolean liveBarsVisible = true;
+    private boolean livePrevPortrait = true;
+    private boolean liveRestoreOrientationPending;
+    private boolean pendingHomeRebuild;
+    private long liveShownSeq;
+    private long liveFpsBaseCount;
+    private long liveFpsBaseAt;
+    /** Terminal viewer message shown; ticker must not overwrite it. */
+    private boolean liveViewerEnded;
     private Switch studyQuickSwitch;
     private TextView studyQuickText;
     private boolean studyQuickSuppress;
@@ -238,6 +261,7 @@ public class MainActivity extends Activity {
 
     /** Live updates only touch the visible page (efficiency + no jank). */
     private void refreshVisiblePage() {
+        updateLiveViewer();
         // 操作密码 changed on another family device and synced here:
         // drop any live unlock session and refresh so the
         // 已开启（全家同步）/未开启 state is never stale.
@@ -424,6 +448,9 @@ public class MainActivity extends Activity {
     @Override
     protected void onPause() {
         super.onPause();
+        // Leaving the app stops the live stream: never keep
+        // pulling frames nobody is watching.
+        closeLiveViewer(true);
         handler.removeCallbacks(ticker);
         if (receiver != null) {
             try { unregisterReceiver(receiver); } catch (Exception ignored) {}
@@ -447,6 +474,22 @@ public class MainActivity extends Activity {
         // tablet layouts differ (bottom nav vs rail, one vs two
         // columns). currentPage and the stored device selection are
         // preserved; setup form is left alone to keep typed input.
+        if (liveRestoreOrientationPending
+                && newConfig.orientation
+                        == Configuration.ORIENTATION_PORTRAIT) {
+            liveRestoreOrientationPending = false;
+            try {
+                setRequestedOrientation(
+                        ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
+            } catch (Exception ignored) {}
+        }
+        if (liveDialog != null) {
+            // Rotating into/out of 横屏满屏 must not rebuild the
+            // whole home UI under the viewer mid-animation;
+            // rebuild once when the viewer closes.
+            pendingHomeRebuild = true;
+            return;
+        }
         if (Config.isConfigured(this)) {
             String sp = subPage;
             String spTitle = subPageTitle;
@@ -1293,6 +1336,7 @@ public class MainActivity extends Activity {
             tvStats = tvVisibleTitle = null;
             screenshotButton = shotPageButton = saveShotButton = deleteShotButton = null;
             messageButton = null;
+            liveButton = null;
             tvMessageStatus = null;
             commSegButtons = null;
             wlQuickButton = null;
@@ -2149,17 +2193,28 @@ public class MainActivity extends Activity {
                         return true;
                     }
                 });
+        // 实时画面 sits beside 截图巡查 (same family: look at the
+        // screen). Portrait: the two share the screenshot card row
+        // so homepage height does not grow; landscape: three across.
+        liveButton = tintedActionButton("实时画面", "eye",
+                C_GREEN_SOFT, C_GREEN_TX, 1f);
+        liveButton.setContentDescription(
+                "实时画面，只在局域网可用，点按全屏看设备当前画面");
+        liveButton.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { openLiveView(); }
+        });
         messageButton = tintedActionButton("发提醒", "chat",
                 C_AMBER_SOFT, C_AMBER_TX, 1f);
-        // v1.0.0: these two long buttons carry the page's main
+        // v1.0.0: these long buttons carry the page's main
         // actions - larger bold text so type matches button size
         // (was 14sp in a 52dp button, looked empty).
-        for (Button b : new Button[]{screenshotButton, messageButton}) {
+        for (Button b : new Button[]{screenshotButton, liveButton,
+                messageButton}) {
             b.setTextSize(17);
             b.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
             try {
                 b.setAutoSizeTextTypeUniformWithConfiguration(
-                        14, 17, 1,
+                        12, 17, 1,
                         android.util.TypedValue.COMPLEX_UNIT_SP);
             } catch (Exception ignored) {}
             b.setPadding(dp(8), dp(10), dp(8), dp(10));
@@ -2179,14 +2234,21 @@ public class MainActivity extends Activity {
             actionRow.setOrientation(LinearLayout.HORIZONTAL);
             actionRow.setGravity(Gravity.CENTER_VERTICAL);
             actionRow.addView(screenshotButton);
+            actionRow.addView(liveButton);
             actionRow.addView(messageButton);
             actions.addView(actionRow);
             actions.addView(tvMessageStatus);
             right.addView(actions);
         } else {
+            // v1.1.1 portrait: 截图巡查（长按查看） full-width row
+            // (half-width truncated the label on real devices even
+            // with autosize); 实时画面 + 发提醒 half/half below.
+            // Width audit at 360dp, fontScale 1.3: full row inner
+            // ~316dp; label 9 glyphs at 17sp*1.3 bold ~200dp + icon
+            // 20dp + padding 16dp fits with margin. Half buttons
+            // ~152dp inner; 4 glyphs ~88dp + icon/padding fits.
             LinearLayout shotCard = card();
             shotCard.setPadding(dp(9), dp(8), dp(9), dp(8));
-            screenshotButton.setMinHeight(dp(48));
             LinearLayout.LayoutParams shotLp =
                     new LinearLayout.LayoutParams(
                             ViewGroup.LayoutParams.MATCH_PARENT,
@@ -2194,19 +2256,21 @@ public class MainActivity extends Activity {
             shotLp.setMargins(dp(3), dp(3), dp(3), dp(3));
             screenshotButton.setLayoutParams(shotLp);
             shotCard.addView(screenshotButton);
+            LinearLayout halfRow = new LinearLayout(this);
+            halfRow.setOrientation(LinearLayout.HORIZONTAL);
+            halfRow.setGravity(Gravity.CENTER_VERTICAL);
+            for (Button b : new Button[]{liveButton, messageButton}) {
+                b.setMinHeight(dp(48));
+                LinearLayout.LayoutParams lp =
+                        new LinearLayout.LayoutParams(0,
+                                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                lp.setMargins(dp(3), dp(3), dp(3), dp(3));
+                b.setLayoutParams(lp);
+                halfRow.addView(b);
+            }
+            shotCard.addView(halfRow);
+            shotCard.addView(tvMessageStatus);
             right.addView(shotCard);
-            LinearLayout msgCard = card();
-            msgCard.setPadding(dp(9), dp(8), dp(9), dp(8));
-            messageButton.setMinHeight(dp(48));
-            LinearLayout.LayoutParams msgLp =
-                    new LinearLayout.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT,
-                            ViewGroup.LayoutParams.WRAP_CONTENT);
-            msgLp.setMargins(dp(3), dp(3), dp(3), dp(3));
-            messageButton.setLayoutParams(msgLp);
-            msgCard.addView(messageButton);
-            msgCard.addView(tvMessageStatus);
-            right.addView(msgCard);
         }
 
         // v3.4.3: home switch rows (user request). No 今日简报
@@ -2460,6 +2524,10 @@ public class MainActivity extends Activity {
                 });
         blSysRow.addView(blSysSwitch);
         ll.addView(blSysRow);
+        ll.addView(caption("桌面、系统界面（音量/通知）、输入法、"
+                + "电话等系统必需组件始终允许，不会出现在名单里，"
+                + "也不能拉黑。⭐常用应用排在最前，"
+                + "长按应用可置顶/取消置顶。"));
 
         LinearLayout actionRow = new LinearLayout(this);
         actionRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -2750,6 +2818,9 @@ public class MainActivity extends Activity {
                 whitelistSet(blLoadedDeviceId));
         java.util.Collections.sort(wlSig);
         for (String p : wlSig) sig.append("|w:").append(p);
+        for (String p : commonApps(blLoadedDeviceId)) {
+            sig.append("|f:").append(p);
+        }
         if (!force && sig.toString().equals(blListSignature)) return;
         blListSignature = sig.toString();
         blList.removeAllViews();
@@ -2760,7 +2831,8 @@ public class MainActivity extends Activity {
             blList.addView(empty);
             return;
         }
-        // Blacklisted first, then regular apps, system apps last.
+        final java.util.List<String> common =
+                commonApps(blLoadedDeviceId);
         java.util.List<JSONObject> rows = new ArrayList<JSONObject>();
         for (int i = 0; i < blApps.length(); i++) {
             JSONObject o = blApps.optJSONObject(i);
@@ -2774,7 +2846,8 @@ public class MainActivity extends Activity {
             // v3.4.0: system apps hidden unless toggled on
             // (already-blacklisted ones stay visible to unblock).
             if (!blShowSystem && o.optInt("s", 0) == 1
-                    && !blSelected.contains(o.optString("p", ""))) {
+                    && !blSelected.contains(o.optString("p", ""))
+                    && !common.contains(o.optString("p", ""))) {
                 continue;
             }
             if (blQuery.length() > 0 && !appMatches(
@@ -2792,7 +2865,10 @@ public class MainActivity extends Activity {
                 JSONObject o = blApps.optJSONObject(i);
                 if (o != null) inApps.add(o.optString("p", ""));
             }
-            for (String pkg : blSelected) {
+            java.util.Set<String> synthetic =
+                    new java.util.HashSet<String>(blSelected);
+            synthetic.addAll(common);
+            for (String pkg : synthetic) {
                 if (inApps.contains(pkg)
                         || isKnownProtectedPackage(pkg)) continue;
                 String label = appLabelFromCache(pkg);
@@ -2827,7 +2903,41 @@ public class MainActivity extends Activity {
             blList.addView(empty);
             return;
         }
+        // 常用 section first (pinned/recent/listed order), then
+        // 全部应用 without repeating the common ones.
+        java.util.List<JSONObject> commonRows =
+                new ArrayList<JSONObject>();
+        java.util.List<JSONObject> restRows =
+                new ArrayList<JSONObject>();
+        for (String pkg : common) {
+            for (JSONObject o : rows) {
+                if (pkg.equals(o.optString("p", ""))) {
+                    commonRows.add(o);
+                    break;
+                }
+            }
+        }
         for (JSONObject o : rows) {
+            if (!commonRows.contains(o)) restRows.add(o);
+        }
+        java.util.List<JSONObject> displayRows =
+                new ArrayList<JSONObject>(commonRows);
+        displayRows.addAll(restRows);
+        final int commonCount = commonRows.size();
+        for (int rowIdx = 0; rowIdx < displayRows.size(); rowIdx++) {
+            JSONObject o = displayRows.get(rowIdx);
+            if (rowIdx == 0 && commonCount > 0) {
+                TextView h = text("⭐ 常用应用（长按应用可置顶/取消置顶）",
+                        13, C_TEXT2, true);
+                h.setPadding(dp(4), dp(8), dp(4), dp(2));
+                blList.addView(h);
+            }
+            if (rowIdx == commonCount && commonCount > 0
+                    && !restRows.isEmpty()) {
+                TextView h = text("全部应用", 13, C_TEXT2, true);
+                h.setPadding(dp(4), dp(10), dp(4), dp(2));
+                blList.addView(h);
+            }
             final String pkg = o.optString("p", "");
             String label = o.optString("l", pkg);
             boolean system = o.optInt("s", 0) == 1;
@@ -2859,7 +2969,9 @@ public class MainActivity extends Activity {
             texts.setOrientation(LinearLayout.VERTICAL);
             texts.setLayoutParams(new LinearLayout.LayoutParams(
                     0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-            TextView labelTv = text(label, 15,
+            TextView labelTv = text(label
+                    + (isPinnedApp(blLoadedDeviceId, pkg)
+                            ? " 📌" : ""), 15,
                     protectedPkg ? C_TEXT2 : C_TEXT, checked);
             labelTv.setSingleLine(true);
             labelTv.setEllipsize(TextUtils.TruncateAt.END);
@@ -2904,6 +3016,8 @@ public class MainActivity extends Activity {
                                             requireOpPin(Config.SCOPE_RULES,
                                                     new Runnable() {
                                                 @Override public void run() {
+                                                    recordFavToggle(
+                                                            blLoadedDeviceId, pkg);
                                                     applyWhitelistRemoval(
                                                             blLoadedDeviceId,
                                                             java.util.Collections
@@ -2927,6 +3041,8 @@ public class MainActivity extends Activity {
                                                     new Runnable() {
                                                 @Override public void run() {
                                                     blSelected.remove(pkg);
+                                                    recordFavToggle(
+                                                            blLoadedDeviceId, pkg);
                                                     blDirty = true;
                                                     paintBlacklistHeader();
                                                     rebuildBlacklistRows(true);
@@ -2963,6 +3079,8 @@ public class MainActivity extends Activity {
                                                         @Override public void
                                                                 run() {
                                                             blSelected.add(pkg);
+                                                            recordFavToggle(
+                                                                    blLoadedDeviceId, pkg);
                                                             blDirty = true;
                                                             applyWhitelistRemoval(
                                                                     blLoadedDeviceId,
@@ -2990,6 +3108,7 @@ public class MainActivity extends Activity {
                                 if (blSelected.contains(pkg)) {
                                     blSelected.remove(pkg);
                                 } else blSelected.add(pkg);
+                                recordFavToggle(blLoadedDeviceId, pkg);
                                 blDirty = true;
                                 paintBlacklistHeader();
                                 rebuildBlacklistRows(true);
@@ -3001,6 +3120,18 @@ public class MainActivity extends Activity {
                 row.setClickable(true);
                 row.setOnClickListener(toggle);
                 cb.setOnClickListener(toggle);
+                row.setOnLongClickListener(
+                        new View.OnLongClickListener() {
+                    @Override public boolean onLongClick(View v) {
+                        boolean pinned = togglePinnedApp(
+                                blLoadedDeviceId, pkg);
+                        toast(pinned
+                                ? "已置顶到常用应用：" + rowLabel
+                                : "已取消置顶：" + rowLabel);
+                        rebuildBlacklistRows(true);
+                        return true;
+                    }
+                });
             }
             blList.addView(row);
         }
@@ -3244,27 +3375,11 @@ public class MainActivity extends Activity {
      *  (control-side mirror of GuardService.isProtectedPackage, so old
      *  peers that don't report pkgProtected are still guarded). */
     static boolean isKnownProtectedPackage(String pkg) {
-        if (pkg == null || pkg.length() == 0) return true;
-        if ("com.familyguard.app".equals(pkg)
-                || "com.android.systemui".equals(pkg)
-                || "com.android.settings".equals(pkg)
-                || "com.miui.home".equals(pkg)
-                || "com.miui.securitycenter".equals(pkg)
-                || "com.miui.packageinstaller".equals(pkg)
-                || "com.android.packageinstaller".equals(pkg)
-                || "com.google.android.packageinstaller".equals(pkg)
-                || "com.android.permissioncontroller".equals(pkg)
-                || "com.google.android.permissioncontroller".equals(pkg)
-                || "com.android.phone".equals(pkg)
-                || "com.android.server.telecom".equals(pkg)
-                || "com.android.incallui".equals(pkg)
-                || pkg.startsWith("com.android.inputmethod")
-                || pkg.contains("launcher")
-                || pkg.contains(".ime.")
-                || pkg.endsWith(".ime")) {
-            return true;
-        }
-        return false;
+        // Mirror of GuardService.isKnownEssentialPackage: desktop,
+        // SystemUI (volume/notifications), IME, Settings, permission
+        // controller, phone/dialer, installer etc. are always
+        // allowed and are never offered for black/white lists.
+        return GuardService.isKnownEssentialPackage(pkg);
     }
 
     /** 关闭/拉黑 only for regular apps; system apps get an explanation. */
@@ -3399,8 +3514,7 @@ public class MainActivity extends Activity {
             blHomeSub.setTextColor(enabled ? C_TEXT2 : C_ORANGE);
         }
         if (wlQuickButton != null) {
-            int n = r == null ? 0 : Rules.stringSet(
-                    r.optJSONArray("whitelist")).size();
+            int n = whitelistSet(id).size();
             wlQuickButton.setText("白名单管理（已选 " + n + " 个）");
             wlQuickButton.setBackground(pressable(
                     n == 0 ? C_ORANGE : C_SURFACE, 14,
@@ -3409,8 +3523,7 @@ public class MainActivity extends Activity {
         }
         if (studyHomeSwitch != null && studyHomeSub != null) {
             boolean on = r != null && r.optBoolean("studyOn", false);
-            int wl = r == null ? 0 : Rules.stringSet(
-                    r.optJSONArray("whitelist")).size();
+            int wl = whitelistSet(id).size();
             JSONObject st = selectedState();
             boolean applied = st != null
                     && st.optBoolean("studyOn", false) == on;
@@ -3446,8 +3559,120 @@ public class MainActivity extends Activity {
         if (deviceId == null || deviceId.length() == 0) {
             return new java.util.HashSet<String>();
         }
-        return Rules.stringSet(Rules.get(this, deviceId)
-                .optJSONArray("whitelist"));
+        java.util.Set<String> out = Rules.stringSet(
+                Rules.get(this, deviceId).optJSONArray("whitelist"));
+        java.util.Iterator<String> it = out.iterator();
+        while (it.hasNext()) {
+            if (isKnownProtectedPackage(it.next())) it.remove();
+        }
+        return out;
+    }
+
+    // ---------- 常用应用 (frequently toggled apps) ----------
+    // Per monitored device, kept on this control end only (no sync
+    // needed): pinned apps (long-press to pin/unpin) first, then
+    // recently toggled, then apps currently on either list. Shown
+    // as a 常用 section at the top of the blacklist page and the
+    // whitelist picker so the parent rarely scrolls the full list.
+
+    private JSONObject favData(String deviceId) {
+        try {
+            return new JSONObject(Config.prefs(this).getString(
+                    "fav_apps_" + deviceId, "{}"));
+        } catch (Exception e) {
+            return new JSONObject();
+        }
+    }
+
+    private void saveFavData(String deviceId, JSONObject d) {
+        if (deviceId == null || deviceId.length() == 0) return;
+        Config.prefs(this).edit().putString(
+                "fav_apps_" + deviceId, d.toString()).apply();
+    }
+
+    private java.util.List<String> favList(String deviceId, String key) {
+        java.util.List<String> out = new ArrayList<String>();
+        JSONArray arr = favData(deviceId).optJSONArray(key);
+        if (arr != null) {
+            for (int i = 0; i < arr.length(); i++) {
+                String pkg = arr.optString(i, "");
+                if (pkg.length() > 0 && !out.contains(pkg)
+                        && !isKnownProtectedPackage(pkg)) {
+                    out.add(pkg);
+                }
+            }
+        }
+        return out;
+    }
+
+    private boolean isPinnedApp(String deviceId, String pkg) {
+        return favList(deviceId, "pinned").contains(pkg);
+    }
+
+    /** Long-press: pin/unpin as 常用. Returns true if now pinned. */
+    private boolean togglePinnedApp(String deviceId, String pkg) {
+        if (isKnownProtectedPackage(pkg)) return false;
+        JSONObject d = favData(deviceId);
+        java.util.List<String> pinned = favList(deviceId, "pinned");
+        boolean nowPinned;
+        if (pinned.contains(pkg)) {
+            pinned.remove(pkg);
+            nowPinned = false;
+        } else {
+            pinned.add(0, pkg);
+            nowPinned = true;
+        }
+        try {
+            JSONArray arr = new JSONArray();
+            for (String x : pinned) arr.put(x);
+            d.put("pinned", arr);
+        } catch (Exception ignored) {}
+        saveFavData(deviceId, d);
+        return nowPinned;
+    }
+
+    /** Record a successful black/white toggle for 常用 ordering. */
+    private void recordFavToggle(String deviceId, String pkg) {
+        if (deviceId == null || deviceId.length() == 0
+                || isKnownProtectedPackage(pkg)) return;
+        JSONObject d = favData(deviceId);
+        java.util.List<String> recent = favList(deviceId, "recent");
+        recent.remove(pkg);
+        recent.add(0, pkg);
+        while (recent.size() > 30) recent.remove(recent.size() - 1);
+        try {
+            JSONArray arr = new JSONArray();
+            for (String x : recent) arr.put(x);
+            d.put("recent", arr);
+        } catch (Exception ignored) {}
+        saveFavData(deviceId, d);
+    }
+
+    /**
+     * Ordered 常用 packages for a device: pinned, then recently
+     * toggled, then currently on either list. Capped so the
+     * section never swallows the page.
+     */
+    private java.util.List<String> commonApps(String deviceId) {
+        java.util.List<String> out = new ArrayList<String>();
+        for (String pkg : favList(deviceId, "pinned")) {
+            if (!out.contains(pkg)) out.add(pkg);
+        }
+        for (String pkg : favList(deviceId, "recent")) {
+            if (!out.contains(pkg)) out.add(pkg);
+        }
+        java.util.List<String> listed = new ArrayList<String>();
+        listed.addAll(blacklistSet(deviceId));
+        listed.addAll(whitelistSet(deviceId));
+        java.util.Collections.sort(listed);
+        for (String pkg : listed) {
+            if (!out.contains(pkg)
+                    && !isKnownProtectedPackage(pkg)) {
+                out.add(pkg);
+            }
+        }
+        while (out.size() > 15) out.remove(out.size() - 1);
+        return out;
     }
 
     private java.util.Set<String> blacklistSet(String deviceId) {
@@ -3516,11 +3741,22 @@ public class MainActivity extends Activity {
         final String deviceId = resolvedSelectedDeviceId();
         final java.util.Set<String> removals =
                 new java.util.HashSet<String>();
+        final java.util.Set<String> initialWl = whitelistSet(deviceId);
         appPickerDialog("选择白名单应用（打开白名单模式后只能用这些）",
-                whitelistSet(deviceId),
+                initialWl,
                 new SetDone() {
                     @Override public void done(
                             final java.util.Set<String> set) {
+                        for (String pkg : set) {
+                            if (!initialWl.contains(pkg)) {
+                                recordFavToggle(deviceId, pkg);
+                            }
+                        }
+                        for (String pkg : initialWl) {
+                            if (!set.contains(pkg)) {
+                                recordFavToggle(deviceId, pkg);
+                            }
+                        }
                         // Apps moved in from the blacklist leave it
                         // too (blacklist gate first, then rules gate
                         // inside editRules; cancelling either leaves
@@ -3562,21 +3798,23 @@ public class MainActivity extends Activity {
                         }
                     }
                 },
-                blacklistSet(deviceId), "黑名单", "白名单", removals);
+                blacklistSet(deviceId), "黑名单", "白名单", removals,
+                true);
     }
 
     /** Toggle study mode with empty-whitelist guidance. */
     private void toggleStudyMode(final boolean on) {
         String id = resolvedSelectedDeviceId();
-        java.util.Set<String> wl = Rules.stringSet(
-                Rules.get(this, id).optJSONArray("whitelist"));
+        java.util.Set<String> wl = whitelistSet(id);
         if (on && wl.isEmpty()) {
             showStyled(new AlertDialog.Builder(this)
                     .setTitle("先选白名单应用")
                     .setMessage("白名单模式开启后，只允许白名单里的"
                             + "学习应用，其他应用打开就退回桌面。"
                             + "现在白名单是空的，直接开启的话设备上"
-                            + "什么应用都打不开。建议先选好学习应用"
+                            + "学习应用都打不开（桌面、音量、输入法等"
+                            + "系统必需组件仍可正常使用）。"
+                            + "建议先选好学习应用"
                             + "（如作业帮、豆包、词典）。")
                     .setPositiveButton("去选应用",
                             new DialogInterface.OnClickListener() {
@@ -3695,8 +3933,7 @@ public class MainActivity extends Activity {
                         toggleStudyMode(on);
                     }
                 }));
-        java.util.Set<String> whitelist =
-                Rules.stringSet(rules.optJSONArray("whitelist"));
+        java.util.Set<String> whitelist = whitelistSet(deviceId);
         Button wlBtn = button("设置白名单（已选 "
                 + whitelist.size() + " 个） ›",
                 whitelist.isEmpty() ? C_ORANGE : C_PRIMARY,
@@ -3708,6 +3945,9 @@ public class MainActivity extends Activity {
             }
         });
         study.addView(wlBtn);
+        study.addView(caption("桌面、系统界面（音量/通知）、输入法、"
+                + "电话等系统必需组件始终允许，不用选，"
+                + "也不会被黑名单拦截。"));
         boolean studyOn = rules.optBoolean("studyOn", false);
         boolean studyApplied = state != null
                 && state.optBoolean("studyOn", false) == studyOn;
@@ -4003,7 +4243,7 @@ public class MainActivity extends Activity {
         for (String k : keep) if (k.equals(pkg)) return false;
         if (isKnownProtectedPackage(pkg)) return true;
         String[] badLabels = {"IntentResolver", "应用包管理组件",
-                "安全服务", "系统界面", "小米安全键盘", "系统界面组件"};
+                "安全服务", "系统界面", "安全键盘", "系统界面组件"};
         for (String b : badLabels) {
             if (label != null && label.contains(b)) return true;
         }
@@ -4331,6 +4571,20 @@ public class MainActivity extends Activity {
                                  final String targetName,
                                  final java.util.Set<String>
                                          conflictRemovals) {
+        appPickerDialog(title, initial, done, conflictSet,
+                conflictName, targetName, conflictRemovals, false);
+    }
+
+    private void appPickerDialog(String title,
+                                 final java.util.Set<String> initial,
+                                 final SetDone done,
+                                 final java.util.Set<String> conflictSet,
+                                 final String conflictName,
+                                 final String targetName,
+                                 final java.util.Set<String>
+                                         conflictRemovals,
+                                 final boolean showCommon) {
+        final String pickerDeviceId = resolvedSelectedDeviceId();
         JSONArray apps = cachedApps();
         if (apps.length() == 0) {
             requestAppList(true);
@@ -4380,6 +4634,14 @@ public class MainActivity extends Activity {
         sysSwitch.setContentDescription("显示系统应用");
         sysRow.addView(sysSwitch);
         box.addView(sysRow);
+        if (showCommon) {
+            TextView note = text("桌面、系统界面（音量/通知）、输入法、"
+                    + "电话等系统必需组件始终允许，不用选。"
+                    + "⭐常用应用排在最前，长按应用可置顶/取消置顶。",
+                    13, C_TEXT2, false);
+            note.setPadding(0, dp(2), 0, dp(2));
+            box.addView(note);
+        }
         if (conflictSet != null) {
             int overlap = 0;
             for (String pkg : initial) {
@@ -4413,7 +4675,11 @@ public class MainActivity extends Activity {
                 JSONArray fresh = cachedApps();
                 for (int i = 0; i < fresh.length(); i++) {
                     JSONObject o = fresh.optJSONObject(i);
-                    if (o != null && o.optInt("x", 0) != 1) rows.add(o);
+                    if (o != null && o.optInt("x", 0) != 1
+                            && !isKnownProtectedPackage(
+                                    o.optString("p", ""))) {
+                        rows.add(o);
+                    }
                 }
                 java.util.Collections.sort(rows,
                         new java.util.Comparator<JSONObject>() {
@@ -4436,12 +4702,54 @@ public class MainActivity extends Activity {
                 list.removeAllViews();
                 String q = search.getText().toString().trim()
                         .toLowerCase(Locale.US);
+                java.util.List<String> common = showCommon
+                        ? commonApps(pickerDeviceId)
+                        : new ArrayList<String>();
+                java.util.List<JSONObject> visible =
+                        new ArrayList<JSONObject>();
                 for (JSONObject o : rows) {
-                    final String pkg = o.optString("p", "");
+                    String vp = o.optString("p", "");
                     if (!showSystem[0] && o.optInt("s", 0) == 1
-                            && !selected.contains(pkg)) continue;
+                            && !selected.contains(vp)
+                            && !common.contains(vp)) continue;
+                    if (!appMatches(o.optString("l", vp), vp, q)) {
+                        continue;
+                    }
+                    visible.add(o);
+                }
+                java.util.List<JSONObject> ordered =
+                        new ArrayList<JSONObject>();
+                for (String pkg : common) {
+                    for (JSONObject o : visible) {
+                        if (pkg.equals(o.optString("p", ""))) {
+                            ordered.add(o);
+                            break;
+                        }
+                    }
+                }
+                int commonCount = ordered.size();
+                for (JSONObject o : visible) {
+                    if (!ordered.contains(o)) ordered.add(o);
+                }
+                for (int rowIdx = 0; rowIdx < ordered.size();
+                        rowIdx++) {
+                    JSONObject o = ordered.get(rowIdx);
+                    if (showCommon && rowIdx == 0 && commonCount > 0) {
+                        TextView h = text("⭐ 常用应用",
+                                13, C_TEXT2, true);
+                        h.setPadding(dp(4), dp(6), dp(4), dp(2));
+                        list.addView(h);
+                    }
+                    if (showCommon && rowIdx == commonCount
+                            && commonCount > 0
+                            && ordered.size() > commonCount) {
+                        TextView h = text("全部应用",
+                                13, C_TEXT2, true);
+                        h.setPadding(dp(4), dp(8), dp(4), dp(2));
+                        list.addView(h);
+                    }
+                    final String pkg = o.optString("p", "");
                     String label = o.optString("l", pkg);
-                    if (!appMatches(label, pkg, q)) continue;
                     LinearLayout row = new LinearLayout(MainActivity.this);
                     row.setOrientation(LinearLayout.HORIZONTAL);
                     row.setGravity(Gravity.CENTER_VERTICAL);
@@ -4456,6 +4764,8 @@ public class MainActivity extends Activity {
                             && !(conflictRemovals != null
                                     && conflictRemovals.contains(pkg));
                     TextView tv = text(label
+                            + (showCommon && isPinnedApp(
+                                    pickerDeviceId, pkg) ? " 📌" : "")
                             + (o.optInt("s", 0) == 1 ? "（系统应用）" : "")
                             + (inConflict
                                     ? (selected.contains(pkg)
@@ -4594,6 +4904,21 @@ public class MainActivity extends Activity {
                     row.setClickable(true);
                     row.setOnClickListener(toggle);
                     cb.setOnClickListener(toggle);
+                    if (showCommon) {
+                        row.setOnLongClickListener(
+                                new View.OnLongClickListener() {
+                            @Override public boolean onLongClick(
+                                    View v) {
+                                boolean pinned = togglePinnedApp(
+                                        pickerDeviceId, pkg);
+                                toast(pinned
+                                        ? "已置顶到常用应用：" + rowLabel
+                                        : "已取消置顶：" + rowLabel);
+                                run();
+                                return true;
+                            }
+                        });
+                    }
                     list.addView(row);
                 }
                 if (list.getChildCount() == 0) {
@@ -5366,8 +5691,10 @@ public class MainActivity extends Activity {
                                         ? "家庭码和规则已恢复。"
                                                 + "最后一步：到“权限”页"
                                                 + "逐项打开使用情况访问、"
-                                                + "无障碍、通知，小米再开"
-                                                + "自启动/省电无限制，"
+                                                + "无障碍、通知，再到系统设置里"
+                                                + "允许自启动/后台运行、"
+                                                + "电池优化选不限制"
+                                                + "（各品牌叫法不同），"
                                                 + "最后开启设备管理员"
                                                 + "防卸载，家长设备就能"
                                                 + "看到这台设备了。"
@@ -5662,8 +5989,10 @@ public class MainActivity extends Activity {
                                         ? "家庭码和规则已带过来。"
                                                 + "最后一步：到“权限”页"
                                                 + "逐项打开使用情况访问、"
-                                                + "无障碍、通知，小米再开"
-                                                + "自启动/省电无限制，"
+                                                + "无障碍、通知，再到系统设置里"
+                                                + "允许自启动/后台运行、"
+                                                + "电池优化选不限制"
+                                                + "（各品牌叫法不同），"
                                                 + "最后开启设备管理员"
                                                 + "防卸载，家长设备就能"
                                                 + "看到这台设备了。"
@@ -6777,6 +7106,502 @@ public class MainActivity extends Activity {
         updateDashboard();
     }
 
+    // ---------- live screen stream （实时画面， LAN only) ----------
+
+    private void openLiveView() {
+        // Same password level as screenshot patrol (default free).
+        if (!categoryUnlocked(Config.SCOPE_SCREENSHOT)) {
+            requireOpPin(Config.SCOPE_SCREENSHOT, new Runnable() {
+                @Override public void run() { openLiveView(); }
+            });
+            return;
+        }
+        String targetId = resolvedSelectedDeviceId();
+        JSONObject entry = selectedDeviceEntry();
+        if (targetId.length() == 0 || entry == null) {
+            toast("还没有设备上报，先等设备出现在顶部列表里");
+            return;
+        }
+        if (entry.optBoolean("role_switched", false)) {
+            toast("该设备已切换为监控端，不能看它的实时画面");
+            return;
+        }
+        String name = entry.optString("name", "设备");
+        // Stale duplicate record (same name, never直连） while the
+        // real device is直连 under a newer id: use the live one
+        // instead of failing against the ghost entry (v1.2.1).
+        if (!GuardService.lanConnectedTo(targetId)) {
+            String liveId = GuardService
+                    .connectedPeerIdForName(name, targetId);
+            if (liveId.length() > 0) {
+                Config.setSelectedDeviceId(this, liveId);
+                targetId = liveId;
+                toast("已切换到正在直连的「" + name + "」");
+            }
+        }
+        showLiveModeChoice(targetId, name);
+    }
+
+    /** 静默 vs 高清 (v1.2.0): both LAN-only, last choice marked. */
+    private void showLiveModeChoice(final String targetId,
+                                    final String name) {
+        final String last = Config.prefs(this).getString(
+                "live_mode_last", LiveStream.MODE_SILENT);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(20), dp(8), dp(20), dp(4));
+        Button silent = new Button(this);
+        silent.setText("静默模式（约 1 帧/秒，无弹窗）"
+                + (LiveStream.MODE_SILENT.equals(last)
+                        ? " · 上次用的" : ""));
+        silent.setAllCaps(false);
+        silent.setTextSize(16);
+        silent.setMinHeight(dp(56));
+        Button hd = new Button(this);
+        hd.setText("高清模式（流畅，设备会弹录屏确认）"
+                + (LiveStream.MODE_HD.equals(last)
+                        ? " · 上次用的" : ""));
+        hd.setAllCaps(false);
+        hd.setTextSize(16);
+        hd.setMinHeight(dp(56));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(0, dp(6), 0, dp(6));
+        silent.setLayoutParams(lp);
+        hd.setLayoutParams(lp);
+        box.addView(silent);
+        box.addView(hd);
+        TextView note = text("两种都只在同一 Wi-Fi（局域网）可用，"
+                + "画面不保存。静默看满 5 分钟自动停；"
+                + "高清看满 10 分钟自动停，设备上会显示"
+                + "“正在共享屏幕给家长”，也能在设备上停止。",
+                13, C_TEXT2, false);
+        note.setPadding(0, dp(6), 0, dp(2));
+        box.addView(note);
+        final AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("「" + name + "」实时画面")
+                .setView(box)
+                .setNegativeButton("取消", null)
+                .create();
+        silent.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                dialog.dismiss();
+                startLiveViewMode(targetId, name,
+                        LiveStream.MODE_SILENT);
+            }
+        });
+        hd.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                dialog.dismiss();
+                startLiveViewMode(targetId, name, LiveStream.MODE_HD);
+            }
+        });
+        showStyledNoAutoFocus(dialog, C_GREEN);
+    }
+
+    private void startLiveViewMode(String targetId, String name,
+                                   String mode) {
+        Config.prefs(this).edit().putString("live_mode_last", mode)
+                .apply();
+        String err = GuardService.startLiveView(this, targetId, name,
+                mode);
+        if (err.length() > 0) {
+            toast(err);
+            return;
+        }
+        showLiveViewer(name, mode);
+    }
+
+    private void showLiveViewer(String name, String mode) {
+        closeLiveViewer(false);
+        liveViewerMode = mode;
+        final Dialog dialog = new Dialog(this,
+                android.R.style.Theme_Black_NoTitleBar_Fullscreen);
+        liveDialog = dialog;
+        liveShownSeq = 0;
+        liveViewerEnded = false;
+        liveFullscreen = false;
+        liveBarsVisible = true;
+        liveFpsBaseCount = 0;
+        liveFpsBaseAt = System.currentTimeMillis();
+        FrameLayout root = new FrameLayout(this);
+        root.setBackgroundColor(Color.BLACK);
+        View.OnClickListener toggleBars = new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                if (liveFullscreen) setLiveBarsVisible(!liveBarsVisible);
+            }
+        };
+        root.setOnClickListener(toggleBars);
+        if (LiveStream.isHd(mode)) {
+            liveSurface = new SurfaceView(this);
+            liveSurface.setContentDescription("设备高清实时画面，满屏时点按隐藏或显示控制条");
+            liveSurface.getHolder().addCallback(
+                    new SurfaceHolder.Callback() {
+                        @Override public void surfaceCreated(
+                                SurfaceHolder holder) {
+                            GuardService.attachHdSurface(
+                                    holder.getSurface());
+                        }
+                        @Override public void surfaceChanged(
+                                SurfaceHolder holder, int format,
+                                int width, int height) {
+                            GuardService.attachHdSurface(
+                                    holder.getSurface());
+                        }
+                        @Override public void surfaceDestroyed(
+                                SurfaceHolder holder) {
+                            GuardService.detachHdSurface(
+                                    holder.getSurface());
+                        }
+                    });
+            FrameLayout.LayoutParams slp =
+                    new FrameLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            Gravity.CENTER);
+            liveSurface.setOnClickListener(toggleBars);
+            root.addView(liveSurface, slp);
+        } else {
+            liveZoom = new ZoomImageView(this, null);
+            liveZoom.setContentDescription("设备实时画面，双指缩放，满屏时点按隐藏或显示控制条");
+            liveZoom.onSingleTap = new Runnable() {
+                @Override public void run() {
+                    if (liveFullscreen) setLiveBarsVisible(!liveBarsVisible);
+                }
+            };
+            root.addView(liveZoom, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT));
+        }
+
+        LinearLayout topBar = new LinearLayout(this);
+        liveTopBar = topBar;
+        topBar.setOrientation(LinearLayout.HORIZONTAL);
+        topBar.setGravity(Gravity.CENTER_VERTICAL);
+        topBar.setPadding(dp(16), dp(10), dp(8), dp(10));
+        topBar.setBackgroundColor(Color.argb(160, 0, 0, 0));
+        liveTitle = text("「" + name + "」· "
+                + (LiveStream.isHd(mode) ? "高清" : "静默"),
+                16, Color.WHITE, true);
+        liveTitle.setSingleLine(true);
+        liveTitle.setEllipsize(TextUtils.TruncateAt.END);
+        liveTitle.setLayoutParams(new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        topBar.addView(liveTitle);
+        Button full = new Button(this);
+        liveFullButton = full;
+        full.setText("横屏满屏");
+        full.setTextSize(14);
+        full.setTextColor(Color.WHITE);
+        full.setAllCaps(false);
+        full.setBackground(pressable(
+                Color.argb(120, 255, 255, 255), 999,
+                Color.argb(120, 255, 255, 255), 0));
+        full.setMinHeight(dp(48));
+        full.setPadding(dp(12), dp(6), dp(12), dp(6));
+        full.setContentDescription("横屏满屏观看实时画面");
+        full.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                setLiveFullscreen(!liveFullscreen);
+            }
+        });
+        topBar.addView(full);
+        Button close = new Button(this);
+        close.setText("✕ 关闭");
+        close.setTextSize(16);
+        close.setTypeface(Typeface.DEFAULT_BOLD);
+        close.setTextColor(Color.WHITE);
+        close.setAllCaps(false);
+        close.setBackground(pressable(C_RED, 999, C_RED, 0));
+        close.setMinHeight(dp(48));
+        close.setMinWidth(dp(76));
+        close.setPadding(dp(16), dp(6), dp(16), dp(6));
+        close.setContentDescription("关闭实时画面");
+        close.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { dialog.dismiss(); }
+        });
+        topBar.addView(close);
+        root.addView(topBar, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP));
+
+        liveMeta = text("正在连接…", 14,
+                Color.argb(230, 255, 255, 255), false);
+        liveMeta.setGravity(Gravity.CENTER);
+        liveMeta.setMaxLines(14);
+        liveMeta.setEllipsize(TextUtils.TruncateAt.END);
+        liveMeta.setPadding(dp(12), dp(10), dp(12), dp(14));
+        liveMeta.setBackgroundColor(Color.argb(140, 0, 0, 0));
+        root.addView(liveMeta, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM));
+
+        // Closing the viewer (button or back) stops the stream
+        // immediately; frames are never saved.
+        dialog.setOnDismissListener(new DialogInterface.OnDismissListener() {
+            @Override public void onDismiss(DialogInterface d) {
+                boolean superseded = liveDialog != null
+                        && liveDialog != dialog;
+                if (liveDialog == dialog) {
+                    liveDialog = null;
+                    liveZoom = null;
+                    liveSurface = null;
+                    liveTitle = null;
+                    liveMeta = null;
+                    liveTopBar = null;
+                    liveFullButton = null;
+                }
+                if (!superseded) {
+                    exitLiveFullscreenUi();
+                    GuardService.stopLiveView(MainActivity.this);
+                    if (pendingHomeRebuild
+                            && Config.isConfigured(MainActivity.this)) {
+                        pendingHomeRebuild = false;
+                        showHome();
+                    }
+                }
+            }
+        });
+        dialog.setOnKeyListener(new DialogInterface.OnKeyListener() {
+            @Override public boolean onKey(DialogInterface d,
+                    int keyCode, KeyEvent event) {
+                if (keyCode == KeyEvent.KEYCODE_BACK
+                        && event.getAction() == KeyEvent.ACTION_UP
+                        && liveFullscreen) {
+                    setLiveFullscreen(false);
+                    return true;
+                }
+                return false;
+            }
+        });
+        dialog.setContentView(root);
+        dialog.show();
+        updateLiveViewer();
+    }
+
+    private void closeLiveViewer(boolean stopStream) {
+        if (liveDialog != null) {
+            Dialog d = liveDialog;
+            liveDialog = null;
+            liveZoom = null;
+            liveSurface = null;
+            liveTitle = null;
+            liveMeta = null;
+            liveTopBar = null;
+            liveFullButton = null;
+            exitLiveFullscreenUi();
+            try { d.dismiss(); } catch (Exception ignored) {}
+        }
+        if (stopStream) GuardService.stopLiveView(this);
+    }
+
+
+    /** 横屏满屏: landscape + immersive system bars; the video
+     *  letterboxes to fill the screen keeping aspect. Tap the
+     *  picture to hide/show the control bars; back or the button
+     *  exits and restores orientation. Stream session untouched. */
+    private void setLiveFullscreen(boolean on) {
+        if (liveDialog == null) return;
+        if (on && !liveFullscreen) {
+            livePrevPortrait = getResources().getConfiguration()
+                    .orientation
+                    == Configuration.ORIENTATION_PORTRAIT;
+            liveRestoreOrientationPending = false;
+        }
+        liveFullscreen = on;
+        if (liveFullButton != null) {
+            liveFullButton.setText(on ? "退出满屏" : "横屏满屏");
+            liveFullButton.setContentDescription(on
+                    ? "退出横屏满屏" : "横屏满屏观看实时画面");
+        }
+        setLiveBarsVisible(true);
+        try {
+            if (on) {
+                setRequestedOrientation(ActivityInfo
+                        .SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
+            } else if (livePrevPortrait) {
+                // Force back to portrait first (sensor alone would
+                // stay landscape while held sideways), then release
+                // the lock once portrait is reached.
+                liveRestoreOrientationPending = true;
+                setRequestedOrientation(ActivityInfo
+                        .SCREEN_ORIENTATION_SENSOR_PORTRAIT);
+            } else {
+                setRequestedOrientation(ActivityInfo
+                        .SCREEN_ORIENTATION_UNSPECIFIED);
+            }
+        } catch (Exception ignored) {}
+        applyLiveImmersive(on);
+    }
+
+    private void exitLiveFullscreenUi() {
+        if (!liveFullscreen) return;
+        liveFullscreen = false;
+        liveBarsVisible = true;
+        try {
+            if (livePrevPortrait) {
+                liveRestoreOrientationPending = true;
+                setRequestedOrientation(ActivityInfo
+                        .SCREEN_ORIENTATION_SENSOR_PORTRAIT);
+            } else {
+                setRequestedOrientation(ActivityInfo
+                        .SCREEN_ORIENTATION_UNSPECIFIED);
+            }
+        } catch (Exception ignored) {}
+        applyLiveImmersive(false);
+    }
+
+    private void setLiveBarsVisible(boolean visible) {
+        liveBarsVisible = visible;
+        int vis = visible ? View.VISIBLE : View.GONE;
+        if (liveTopBar != null) liveTopBar.setVisibility(vis);
+        if (liveMeta != null) liveMeta.setVisibility(vis);
+    }
+
+    private void applyLiveImmersive(boolean on) {
+        try {
+            Window w = liveDialog != null
+                    ? liveDialog.getWindow() : getWindow();
+            if (w == null) return;
+            View decor = w.getDecorView();
+            if (on) {
+                decor.setSystemUiVisibility(
+                        View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                        | View.SYSTEM_UI_FLAG_FULLSCREEN
+                        | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                        | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                        | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                        | View.SYSTEM_UI_FLAG_LAYOUT_STABLE);
+            } else {
+                decor.setSystemUiVisibility(
+                        View.SYSTEM_UI_FLAG_LAYOUT_STABLE);
+            }
+        } catch (Exception ignored) {}
+    }
+
+    /** Refresh the live viewer from GuardService state. Called on
+     *  every service broadcast (frame arrival) and the 1s ticker
+     *  (countdown / timeouts). No-op when not watching. */
+    private void updateLiveViewer() {
+        if (liveDialog == null || liveMeta == null) return;
+        if (liveViewerEnded) {
+            if (LiveStream.isHd(liveViewerMode)) fitLiveSurface();
+            return;
+        }
+        long now = System.currentTimeMillis();
+        // Session limits, enforced monitor-side too.
+        if (GuardService.liveViewActive()
+                && LiveStream.sessionExpired(liveViewerMode,
+                        GuardService.liveStartedAt, now)) {
+            GuardService.stopLiveView(this);
+            liveViewerEnded = true;
+            setLiveBarsVisible(true);
+            liveMeta.setText("已看满 "
+                    + (LiveStream.isHd(liveViewerMode) ? "10" : "5")
+                    + " 分钟，实时画面自动停止，"
+                    + "想继续看请关掉后重新点“实时画面”");
+            return;
+        }
+        if (GuardService.liveViewActive()
+                && LiveStream.firstFrameTimedOut(liveViewerMode,
+                        GuardService.liveStartedAt,
+                        GuardService.liveFirstFrameAt, now)) {
+            String stage = GuardService.liveStage;
+            GuardService.stopLiveView(this);
+            liveViewerEnded = true;
+            setLiveBarsVisible(true);
+            liveMeta.setText((LiveStream.isHd(liveViewerMode)
+                    ? "一直没有画面：设备可能还没点“允许”共享屏幕，"
+                            + "或被监控端还是旧版本，请更新被监控端"
+                            + "后再试（也要确认它亮屏）"
+                    : "一直没有画面：请确认被监控端已更新、亮屏、"
+                            + "无障碍已开启")
+                    + (stage.length() > 0
+                            ? "\n卡在：" + stage : ""));
+            return;
+        }
+        if (LiveStream.isHd(liveViewerMode)) {
+            fitLiveSurface();
+        }
+        byte[] jpeg = GuardService.liveFrameJpeg;
+        long seq = GuardService.liveFrameSeq;
+        if (jpeg != null && seq != liveShownSeq && liveZoom != null) {
+            Bitmap bmp = BitmapFactory.decodeByteArray(jpeg, 0,
+                    jpeg.length);
+            if (bmp != null) {
+                liveZoom.setFrameBitmap(bmp);
+                liveShownSeq = seq;
+            }
+        }
+        if ("error".equals(GuardService.liveState)) {
+            setLiveBarsVisible(true);
+            liveMeta.setText(GuardService.liveError.length() > 0
+                    ? GuardService.liveError : "实时画面已停止");
+            return;
+        }
+        if (GuardService.liveFirstFrameAt == 0) {
+            liveMeta.setText(GuardService.liveStatusNote.length() > 0
+                    ? GuardService.liveStatusNote
+                    : "正在连接「" + GuardService.liveDeviceName
+                            + "」…（局域网直连）");
+            return;
+        }
+        // Actual fps over a rolling window (system screenshot
+        // rate-limit usually caps this around 1-2 fps).
+        long count = GuardService.liveFrameCount;
+        double fps = 0;
+        if (now - liveFpsBaseAt >= 3000L) {
+            fps = (count - liveFpsBaseCount) * 1000.0
+                    / Math.max(1L, now - liveFpsBaseAt);
+            liveFpsBaseCount = count;
+            liveFpsBaseAt = now;
+        }
+        long ageSec = Math.max(0L,
+                (now - GuardService.liveLastFrameAt) / 1000L);
+        long remain = LiveStream.remainingSec(liveViewerMode,
+                GuardService.liveStartedAt, now);
+        StringBuilder sb = new StringBuilder();
+        sb.append(LiveStream.isHd(liveViewerMode)
+                ? "高清实时画面 · 局域网 · 不保存"
+                : "静默实时画面 · 局域网 · 不保存");
+        if (fps > 0) {
+            sb.append(" · 约 ").append(String.format(Locale.CHINA,
+                    "%.1f", fps)).append(" 帧/秒");
+        }
+        if (ageSec >= 3) sb.append(" · 画面 ").append(ageSec)
+                .append(" 秒前");
+        if (GuardService.liveStatusNote.length() > 0) {
+            sb.append(" · ").append(GuardService.liveStatusNote);
+        }
+        sb.append(" · 还可看 ").append(remain / 60).append(":")
+                .append(String.format(Locale.CHINA, "%02d", remain % 60));
+        liveMeta.setText(sb.toString());
+    }
+
+    /** Keep HD video aspect: letterbox the SurfaceView. */
+    private void fitLiveSurface() {
+        if (liveSurface == null || liveDialog == null) return;
+        int vw = GuardService.hdVideoWidth();
+        int vh = GuardService.hdVideoHeight();
+        View parent = (View) liveSurface.getParent();
+        if (vw <= 0 || vh <= 0 || parent == null) return;
+        int pw = parent.getWidth();
+        int ph = parent.getHeight();
+        if (pw <= 0 || ph <= 0) return;
+        float scale = Math.min((float) pw / vw, (float) ph / vh);
+        int w = Math.max(1, Math.round(vw * scale));
+        int h = Math.max(1, Math.round(vh * scale));
+        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams)
+                liveSurface.getLayoutParams();
+        if (lp.width != w || lp.height != h) {
+            lp.width = w;
+            lp.height = h;
+            lp.gravity = Gravity.CENTER;
+            liveSurface.setLayoutParams(lp);
+        }
+    }
+
     private void paintShotButton(Button b, JSONObject entry, boolean pending) {
         if (b == null) return;
         boolean switched = entry != null && entry.optBoolean("role_switched", false);
@@ -6806,6 +7631,12 @@ public class MainActivity extends Activity {
         boolean pending = GuardService.screenshotPending();
         paintShotButton(screenshotButton, entry, pending);
         paintShotButton(shotPageButton, entry, pending);
+        if (liveButton != null) {
+            boolean switched = entry != null
+                    && entry.optBoolean("role_switched", false);
+            liveButton.setEnabled(entry != null && !switched);
+            liveButton.setText("实时画面");
+        }
         if (tvShotDevice != null) {
             tvShotDevice.setText(entry == null
                     ? "当前设备：暂无（等设备上报）"
@@ -6999,11 +7830,17 @@ public class MainActivity extends Activity {
         private float baseScale = 1f;
         private float lastX, lastY;
         private boolean dragging;
+        private int frameW, frameH;
+        Runnable onSingleTap;
 
         ZoomImageView(Context ctx, Bitmap bmp) {
             super(ctx);
             setScaleType(ScaleType.MATRIX);
-            setImageBitmap(bmp);
+            if (bmp != null) {
+                frameW = bmp.getWidth();
+                frameH = bmp.getHeight();
+                setImageBitmap(bmp);
+            }
             scaleDetector = new ScaleGestureDetector(ctx,
                     new ScaleGestureDetector.SimpleOnScaleGestureListener() {
                         @Override
@@ -7023,7 +7860,12 @@ public class MainActivity extends Activity {
             gestureDetector = new GestureDetector(ctx,
                     new GestureDetector.SimpleOnGestureListener() {
                         @Override
-                        public boolean onDoubleTap(MotionEvent e) {
+                        public boolean onSingleTapConfirmed(MotionEvent e) {
+                        if (onSingleTap != null) onSingleTap.run();
+                        return true;
+                    }
+                    @Override
+                    public boolean onDoubleTap(MotionEvent e) {
                             if (currentScale() > baseScale * 1.05f) {
                                 fit();
                             } else {
@@ -7037,6 +7879,25 @@ public class MainActivity extends Activity {
                             return true;
                         }
                     });
+        }
+
+        /** Live stream: swap in the newest frame. Same size keeps
+         *  the current zoom/pan; a size change (rotation on the
+         *  other end) refits. Old bitmap is left for GC (the
+         *  ImageView may still be drawing it this frame). */
+        void setFrameBitmap(Bitmap bmp) {
+            if (bmp == null) return;
+            boolean sizeChanged = bmp.getWidth() != frameW
+                    || bmp.getHeight() != frameH;
+            frameW = bmp.getWidth();
+            frameH = bmp.getHeight();
+            setImageBitmap(bmp);
+            if (sizeChanged || getWidth() == 0) {
+                if (getWidth() > 0) fit();
+            } else {
+                clamp();
+                setImageMatrix(matrix);
+            }
         }
 
         private float currentScale() {
@@ -7422,7 +8283,7 @@ public class MainActivity extends Activity {
             LinearLayout tab = new LinearLayout(this);
             tab.setOrientation(LinearLayout.VERTICAL);
             tab.setGravity(Gravity.CENTER);
-            tab.setPadding(dp(8), dp(7), dp(8), dp(7));
+            tab.setPadding(dp(8), dp(5), dp(8), dp(5));
             // Selected: same C_CARD as sheet, top corners only,
             // bottom overlaps sheet border (merge). Unselected:
             // recessed C_TAB_BG, shorter (top margin), muted.
@@ -7443,8 +8304,17 @@ public class MainActivity extends Activity {
             // v3.4.1: every tab the same height/top edge — a badge
             // （已离线/白名单模式中） on one device must not make its
             // tab taller than the others.
+            // v1.1.0: 58dp clipped the badge text vertically on
+            // real devices (status column + badge + padding exceed
+            // it, worse with larger system font). Height now fits
+            // both rows and grows with font scale; all tabs share
+            // it so tops stay aligned.
+            float fontScale = getResources().getConfiguration().fontScale;
+            int tabHeightDp = anyBadge
+                    ? Math.round(64 * Math.max(1f, fontScale))
+                    : Math.round(46 * Math.max(1f, fontScale));
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                    tabWidth, dp(anyBadge ? 58 : 44));
+                    tabWidth, dp(tabHeightDp));
             lp.setMargins(idx > 0 ? dp(4) : 0, 0, 0,
                     selected ? -dp(2) : 0);
             tab.setLayoutParams(lp);
@@ -7461,6 +8331,7 @@ public class MainActivity extends Activity {
             TextView dot = text("●", 10,
                     switched ? C_AMBER : online ? C_GREEN : C_RED, false);
             dot.setGravity(Gravity.CENTER);
+            dot.setIncludeFontPadding(false);
             statusCol.addView(dot);
             if (!switched && online) {
                 boolean lanDot = GuardService.lanConnectedTo(id);
@@ -7514,7 +8385,8 @@ public class MainActivity extends Activity {
             if (badge == null && anyBadge) {
                 // Reserve the badge row so titles align across tabs.
                 TextView spacer = text(" ", 13, C_TEXT2, false);
-                spacer.setPadding(dp(8), dp(1), dp(8), dp(1));
+                spacer.setPadding(dp(8), dp(2), dp(8), dp(2));
+                spacer.setIncludeFontPadding(false);
                 LinearLayout.LayoutParams slp =
                         new LinearLayout.LayoutParams(
                                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -7528,7 +8400,8 @@ public class MainActivity extends Activity {
                 TextView badgeTv = text(badge, 13, badgeColor, true);
                 badgeTv.setGravity(Gravity.CENTER);
                 badgeTv.setSingleLine(true);
-                badgeTv.setPadding(dp(8), dp(1), dp(8), dp(1));
+                badgeTv.setPadding(dp(8), dp(2), dp(8), dp(2));
+                badgeTv.setIncludeFontPadding(false);
                 badgeTv.setBackground(rounded(C_SURFACE, 999,
                         C_BORDER, 1));
                 LinearLayout.LayoutParams blp2 =
@@ -7543,6 +8416,9 @@ public class MainActivity extends Activity {
 
             tab.setOnClickListener(new View.OnClickListener() {
                 @Override public void onClick(View v) {
+                    // Switching device stops any live view first, so
+                    // frames can never land on the wrong device tab.
+                    closeLiveViewer(true);
                     Config.setSelectedDeviceId(MainActivity.this, id);
                     lastSelectorKey = "";
                     lastVisibleJson = "";
@@ -7965,11 +8841,12 @@ public class MainActivity extends Activity {
 
         LinearLayout tipCard = card();
         tipCard.setBackground(rounded(C_AMBER_SOFT, 16, Color.rgb(253, 224, 171), 1));
-        tipCard.addView(text("小米设备还要手动做", 15, C_TEXT, true));
-        tipCard.addView(caption("设置 → 应用设置 → 应用管理 → 学伴守护 → 打开“自启动”，"
-                + "省电策略选“无限制”。不做这步，后台容易被小米杀掉。\n"
+        tipCard.addView(text("还要手动做（防后台被杀）", 15, C_TEXT, true));
+        tipCard.addView(caption("到系统设置 → 应用 → 学伴守护，允许“自启动/后台运行”，"
+                + "电池/省电选“无限制/不优化”（各品牌叫法不同，"
+                + "如自启动、后台运行、电池优化）。不做这步，后台容易被系统杀掉。\n"
                 + "防被关掉还要三步：①“权限”页开启“设备管理员防卸载”；"
-                + "②用小米“应用锁”把系统“设置”锁上；③本应用在被监控端"
+                + "②如果系统有“应用锁”，用它把系统“设置”锁上；③本应用在被监控端"
                 + "不会出现在多任务界面里，划不掉；万一被强停，服务会自恢复，"
                 + "家长设备也会收到“已离线（可能被划掉/强停）”报警。"));
         left.addView(tipCard);
@@ -8054,8 +8931,36 @@ public class MainActivity extends Activity {
             @Override public void onClick(View v) { toggleDeviceAdmin(); }
         });
         permCard.addView(bAdmin);
+
+        Button bFullScreen = permButton();
+        bFullScreen.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                ensureMaintenanceThen(new Runnable() {
+                    @Override public void run() {
+                        if (Build.VERSION.SDK_INT >= 34) {
+                            try {
+                                Intent i = new Intent(
+                                        Settings
+                                        .ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT);
+                                i.setData(Uri.parse("package:"
+                                        + getPackageName()));
+                                startActivity(i);
+                                return;
+                            } catch (Exception ignored) {}
+                        }
+                        Intent i = new Intent(
+                                Settings.ACTION_APP_NOTIFICATION_SETTINGS);
+                        i.putExtra(Settings.EXTRA_APP_PACKAGE,
+                                getPackageName());
+                        openSettings(i);
+                    }
+                });
+            }
+        });
+        permCard.addView(bFullScreen);
         left.addView(permCard);
-        permButtons = new Button[]{bUsage, bA11y, bNotif, bBattery, bAdmin};
+        permButtons = new Button[]{bUsage, bA11y, bNotif, bBattery,
+                bAdmin, bFullScreen};
 
         right.addView(sectionTitle("每项权限是干什么的"));
         LinearLayout explain = card();
@@ -8063,7 +8968,8 @@ public class MainActivity extends Activity {
                 + "• 无障碍服务：打开瞬间发现、分屏/小窗检测、远程关闭退回桌面、截图巡查\n"
                 + "• 通知权限：守护运行与提醒通知\n"
                 + "• 电池优化白名单：防止后台被系统杀掉\n"
-                + "• 设备管理员防卸载：开启后学伴守护不能被直接卸载，想卸载必须先输密码进维护模式停用它；未开启时孩子长按图标就能卸载（必须开启）"));
+                + "• 设备管理员防卸载：开启后学伴守护不能被直接卸载，想卸载必须先输密码进维护模式停用它；未开启时孩子长按图标就能卸载（必须开启）\n"
+                + "• 全屏通知：高清实时画面确认、发提醒在锁屏/息屏时能全屏弹出（安卓 14 起要手动允许；不允许也能用，高清确认会以悬浮卡弹出）"));
         right.addView(explain);
         return scroll(ll);
     }
@@ -8178,12 +9084,13 @@ public class MainActivity extends Activity {
             paintPerm(permButtons[1], p1, "第2步 无障碍服务（分屏/小窗/截图/关闭）");
             paintPerm(permButtons[2], p2, "第3步 通知权限（守护运行提醒）");
             paintPerm(permButtons[3], p3, "第4步 电池优化白名单（防后台被杀）");
+            boolean p5 = fullScreenIntentAllowed();
             if (wizardProgress != null) {
                 int done = (p0 ? 1 : 0) + (p1 ? 1 : 0) + (p2 ? 1 : 0)
                         + (p3 ? 1 : 0) + (adminOn ? 1 : 0);
                 wizardProgress.setText(done >= 5
                         ? "全部完成，这台设备已上线，去监控端看看"
-                        : "已完成 " + done + " / 5 步");
+                        : "已完成 " + done + " / 5 步（第 6 步可选）");
                 wizardProgress.setTextColor(done >= 5
                         ? C_GREEN_TX : C_PRIMARY);
             }
@@ -8191,6 +9098,10 @@ public class MainActivity extends Activity {
                 paintPerm(permButtons[4], adminOn,
                         adminOn ? "第5步 设备管理员防卸载：已开启（点此停用，需维护模式）"
                                 : "第5步 设备管理员防卸载：未开启，孩子长按就能删（点此开启）");
+            }
+            if (permButtons.length > 5) {
+                paintPerm(permButtons[5], p5,
+                        "第6步（可选）全屏通知（息屏时高清确认/提醒全屏弹出）");
             }
         }
     }
@@ -8709,6 +9620,15 @@ public class MainActivity extends Activity {
 
         ll.addView(sectionTitle("安全与帮助"));
         LinearLayout g4 = settingsGroup();
+        g4.addView(settingRow("📶", "局域网诊断",
+                "本机地址、设备直连状态、最近发现和连接失败原因（实时画面连不上时看这里）",
+                false,
+                new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        showLanDiagnostics();
+                    }
+                }));
+        g4.addView(divider());
         g4.addView(settingRow("🛡", "安全自检",
                 "家庭码/密码强度、操作密码、通信方式、防卸载、无障碍、异常消息",
                 false,
@@ -8795,6 +9715,29 @@ public class MainActivity extends Activity {
         footer.setPadding(0, dp(24), 0, dp(8));
         ll.addView(footer);
         return scroll(ll);
+    }
+
+    private void showLanDiagnostics() {
+        showStyled(new AlertDialog.Builder(this)
+                .setTitle("局域网诊断")
+                .setMessage(GuardService.lanDiagnosticsText(this))
+                .setPositiveButton("重新检测",
+                        new DialogInterface.OnClickListener() {
+                            @Override public void onClick(
+                                    DialogInterface d, int w) {
+                                GuardService.kickAllLanReconnect();
+                                toast("正在重新发现局域网设备…");
+                                new android.os.Handler(
+                                        android.os.Looper.getMainLooper())
+                                        .postDelayed(new Runnable() {
+                                    @Override public void run() {
+                                        showLanDiagnostics();
+                                    }
+                                }, 2500L);
+                            }
+                        })
+                .setNegativeButton("关闭", null)
+                .create(), C_PRIMARY);
     }
 
     private void chooseScreenshotRetention() {
@@ -9495,15 +10438,18 @@ public class MainActivity extends Activity {
                 + "2. 家长设备选“监控端”，每台设备选“被监控端”，设备名称各起一个不同的"
                 + "（如“孩子的设备”“客厅设备”）。\n"
                 + "3. 所有设备的家庭码和密码必须填得完全一致。\n"
-                + "4. 设备到“权限”页逐项打开权限（全部 ✓）；小米设备再手动开自启动、"
-                + "省电策略选无限制（设备也要）。\n"
+                + "4. 设备到“权限”页逐项打开权限（全部 ✓）；再到系统设置里"
+                + "允许自启动/后台运行、电池优化选不限制"
+                + "（各品牌叫法不同，监控端也要）。\n"
                 + "5. 回到设备“监控”页，顶部标签里应出现设备，点标签切换查看。");
         helpSection(ll, "功能总览",
                 "• 实时监控：看孩子设备正在用的应用，分屏、小窗、画中画、多任务界面都能看到，浏览器还能看到正在浏览的网站。\n"
                 + "• 远程关闭/拉黑：普通应用退回桌面，小窗也能关掉；黑名单应用一打开就自动拦截，首页开关一键开/关。\n"
                 + "• 截图巡查：点按截图、长按查看，抽查允许的应用里在聊什么，截图自动删除。\n"
+                + "• 实时画面：在家同一 Wi-Fi 时点“实时画面”，可选静默模式（约每秒 1 帧、无弹窗，5 分钟自动停）或高清模式（流畅，设备会弹录屏确认，10 分钟自动停）；观看时可点“横屏满屏”横过来满屏看；只走局域网、不保存，不在同一网络时用不了，请用截图巡查。\n"
                 + "• 发提醒：全屏弹窗到孩子设备上，可编辑预设话术，孩子点“知道了”你能看到确认。\n"
-                + "• 白名单模式：开启后只能用白名单里的应用，首页开关一键开/关。\n"
+                + "• 白名单模式：开启后只能用白名单里的应用，首页开关一键开/关。桌面、系统界面（音量/通知）、输入法、电话等系统必需组件始终允许，不用选。\n"
+                + "• 常用应用：黑名单页和白名单选择里，常用应用排在最前（置顶、最近勾选过的、已在名单里的），长按应用可置顶/取消置顶，不用每次翻全部列表。\n"
                 + "• 应用限时/使用时段：每天和单次上限、可用时间段，孩子可申请延时、你批准。\n"
                 + "• 远程休息/番茄钟：全屏休息倒计时；番茄钟有倒计时小窗，孩子也能自己开始。\n"
                 + "• 每日简报：今日各应用用量、拦截次数、最近7天趋势，可每晚推送汇总。\n"
@@ -9565,6 +10511,17 @@ public class MainActivity extends Activity {
                 + "要求：设备无障碍已开启、系统 Android 11 以上。息屏、防截屏页面（如支付页）"
                 + "截不到，会提示原因。覆盖安装新版后若提示无截图权限，"
                 + "请在设备上把“学伴守护”无障碍关掉再重新打开一次。");
+        helpSection(ll, "实时画面",
+                "监控页点“实时画面”，先选模式（会记住上次用的）："
+                + "静默模式约每秒 1 帧、设备上无弹窗、双指可缩放，"
+                + "看满 5 分钟自动停；高清模式流畅很多，但设备上会弹"
+                + "系统录屏确认，要点“允许”才开始，共享期间设备通知栏"
+                + "会显示“正在共享屏幕给家长”，也能在设备上停止，"
+                + "看满 10 分钟自动停。两种都只在家里同一 Wi-Fi"
+                + "（局域网直连）时可用，画面只在局域网内加密传输、"
+                + "不保存到任何设备，关掉窗口立即停。"
+                + "不在同一网络（互联网中转）时用不了实时画面，"
+                + "请改用截图巡查。两台设备都要更新到同一版本。");
         helpSection(ll, "权限说明（被监控端）",
                 "• 使用情况访问：检测当前应用。\n"
                 + "• 无障碍服务：打开瞬间发现、分屏/小窗检测、远程关闭、截图巡查。\n"
@@ -9648,8 +10605,9 @@ public class MainActivity extends Activity {
                 + "服务被杀后会靠看门狗/开机自启自动恢复。设备超过 60 秒无上报，"
                 + "设备会收到“已离线（可能被划掉/强停）”报警"
                 + "（可在“设置”页关闭通知，日志仍会记录）。\n"
-                + "请在设备上做齐：开启“设备管理员防卸载”；小米开自启动+省电无限制；"
-                + "用小米“应用锁”锁上系统“设置”。\n"
+                + "请在设备上做齐：开启“设备管理员防卸载”；允许自启动/后台运行、"
+                + "电池优化选不限制（各品牌叫法不同）；"
+                + "系统有“应用锁”时用它锁上系统“设置”。\n"
                 + "上限：没有设备所有者（Device Owner）模式时，设置里强行停止、"
                 + "安全模式、关机、恢复出厂无法完全拦截，只能报警+自恢复。"
                 + "设备所有者模式最强，但要恢复出厂后用电脑 ADB 设置，暂不默认，"
@@ -9657,7 +10615,7 @@ public class MainActivity extends Activity {
         helpSection(ll, "管控：白名单模式/限时/时段",
                 "底部“管控”页对选中的设备设置，规则加密同步到设备、"
                 + "离线也照常执行；改规则默认需操作密码（保护范围里可调）。\n"
-                + "• 白名单模式：开启后只允许白名单应用，其他应用（含分屏/小窗）"
+                + "• 白名单模式：开启后只允许白名单应用（桌面、系统界面（音量/通知）、输入法、电话等系统必需组件始终允许，不用选，也不能拉黑），其他应用（含分屏/小窗）"
                 + "打开就退回桌面并通知你。监控页也有快捷开关。\n"
                 + "• 应用限时：给某个应用设每天上限和单次上限（如豆包每天40分/单次20分）。"
                 + "快到时设备先弹窗提醒（还剩约5分钟），到时自动关闭并拦住重开；"
@@ -9702,7 +10660,7 @@ public class MainActivity extends Activity {
                 + "界面深色模式跟随系统，晚上自动变暗。");
         helpSection(ll, "常见问题",
                 "• 设备开游戏设备不显示：看两边是否都“已连接”、设备“最近上报”是否在十几秒内；"
-                + "设备也要开自启动+省电无限制。\n"
+                + "监控端也要允许自启动/后台运行、电池优化选不限制。\n"
                 + "• 显示设备离线：先看是不是“控制端重连中”，那不是设备离线，等几秒自动刷新。\n"
                 + "• 还能卸载：说明“设备管理员防卸载”没开启（未开启时孩子长按图标就能删），"
                 + "到设备“权限”页或“设置→守护与角色”开启后再试。\n"
@@ -9837,6 +10795,15 @@ public class MainActivity extends Activity {
                 + "正式版之后的变化记录在这里。");
         ll.addView(intro);
         String[][] entries = {
+            {"v1.3.0", "实时画面正式可用：静默模式无弹窗约每秒一帧，高清模式共享整个屏幕、画面流畅，切换应用也能连续看到。观看时新增“横屏满屏”按钮，横过来满屏看，满屏时点画面可隐藏控制条。黑/白名单常用应用排在最前，长按可置顶。桌面、系统界面（音量/通知）、输入法、电话等系统必需组件始终允许，不用选。界面文案为各品牌安卓通用说法。监控端更新即可用横屏满屏，被监控端不用更新。"},
+            {"v1.2.5", "高清实时画面直接共享整个屏幕：新系统之前会让孩子选一个应用共享，选完就只能看那个应用，切换应用就看不到了。这一版系统确认改为整个屏幕，点允许后孩子切换任何应用、回桌面都能连续看到，不用再选应用。设备上的确认卡也简化为只有一个“知道了”按钮，点完直接进系统确认。被监控设备更新这一版即可生效，监控端不用更新也能看。"},
+            {"v1.2.4", "修复高清实时画面在被监控设备上不弹录屏确认的问题：后台直接拉起确认框会被很多系统静默拦截，全屏通知在新系统上默认也没权限。这一版改为先在设备上弹出确认卡（和发提醒一样的悬浮卡），点“允许共享屏幕”后再弹系统录屏确认；全屏通知同时发送作息屏/锁屏兜底。监控端能看到设备确认到哪一步（已弹出/已点允许/未允许/失败原因），局域网诊断里也新增高清确认阶段和权限状态。被监控端权限向导新增第 6 步“全屏通知”。被监控设备必须更新这一版高清确认才会弹出，监控端更新后能看到确认阶段。"},
+            {"v1.2.3", "继续修复实时画面连不上、应用变卡的问题：找到根源是本机在主线程写局域网连接被系统拒绝，自己把健康直连反复掐断（诊断里断开次数高达几百次）。这一版所有局域网发送改走专用线程；对方拒绝连接时会说明原因，诊断里能看到“对方拒绝原因”；连不上时自动放慢重试，不再反复拨号把应用拖卡。监控端和被监控端都建议更新到这一版。"},
+            {"v1.2.2", "修复实时画面一直提示“直连闪断”的问题：两台设备不再同时互相拨号抢连接，已有健康直连时不再被新连接替换；连接偶尔更换时画面会话自动续上，不用重看；设备确认消息双路发送，不会因为一次连接更换丢失。局域网诊断新增实时画面目标、确认状态、已收帧数和最近断开原因，诊断能直接定位。建议监控端和被监控端都更新到这一版。"},
+            {"v1.2.1", "修复实时画面明明在同一局域网、诊断也显示已直连却提示断开的问题：直连闪断时不再放弃，自动重新连接并续上画面；连接改走固定端口并绑定 Wi-Fi 网络，开着 VPN 也不容易被带偏；两台设备会互相拨号找对方。连不上时会说清具体卡在哪一步（没找到地址/拨号失败/设备没确认/确认了没画面），旧的重复设备记录会标明并自动切到正在直连的那台。建议监控端和被监控端都更新。"},
+            {"v1.2.0", "实时画面新增高清模式：点“实时画面”可选静默模式（约每秒 1 帧、无弹窗）或高清模式（流畅，设备上会弹系统录屏确认，点允许才开始，共享期间通知栏有提示、也能在设备上停止）。两种都只走局域网、加密传输、不保存；静默 5 分钟、高清 10 分钟自动停，会记住上次用的模式。界面文案改为各品牌安卓通用说法（自启动/后台运行/电池优化各品牌叫法不同）。两台设备都要更新到 v1.2.0 才能用高清模式。"},
+            {"v1.1.1", "修复实时画面在局域网也连不上的问题：连接假死时自动断开重连；记住设备上次的局域网地址，广播找不到时直接连、单播找；还能通过中转先打招呼、让设备反过来连（画面仍只走局域网）。设置里新增“局域网诊断”，连不上时能看到具体原因。监控页按钮重排：截图巡查（长按查看）整行显示，不再截断，实时画面和发提醒并排在下面。"},
+            {"v1.1.0", "新增实时画面：在家同一 Wi-Fi 时，监控页点“实时画面”就能连续看孩子设备屏幕（只走局域网、不保存、5 分钟自动停；画面约每秒一两帧）。黑/白名单里常用应用排在最前，长按可置顶，不用每次在全部应用里翻。桌面、系统界面（音量/通知）、输入法、电话等系统必需组件始终允许，不用选，白名单模式下也能回桌面、调音量。修复：局域网直连暂时断开时实时画面会自动重连（开着 VPN 时会给出提示）；看过实时画面后截图巡查不再误报太频繁；设备标签上的状态字不再被裁掉。"},
             {"v1.0.0", "学伴守护正式版。实时查看孩子设备正在用的应用（分屏、小窗、画中画都能看到），远程关闭/拉黑，截图巡查，发提醒弹窗，白名单模式，黑名单模式，应用限时与申请延时，使用时段，远程休息，番茄钟，今日用量与每日简报。局域网优先、不用注册账号，数据加密传输。全部功能说明见“设置→使用说明”。"},
         };
         for (String[] e : entries) {
@@ -10888,6 +11855,17 @@ public class MainActivity extends Activity {
             String needle = getPackageName() + "/" + GuardAccessibilityService.class.getName();
             String shortNeedle = getPackageName() + "/.GuardAccessibilityService";
             return enabled.contains(needle) || enabled.contains(shortNeedle);
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private boolean fullScreenIntentAllowed() {
+        if (Build.VERSION.SDK_INT < 34) return true;
+        try {
+            NotificationManager nm = (NotificationManager)
+                    getSystemService(NOTIFICATION_SERVICE);
+            return nm != null && nm.canUseFullScreenIntent();
         } catch (Exception e) {
             return false;
         }

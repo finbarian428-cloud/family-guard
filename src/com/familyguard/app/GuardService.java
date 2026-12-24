@@ -139,8 +139,13 @@ public class GuardService extends Service {
     /** Reassembly buffers keyed by requestId (control end). */
     private final Map<String, ShotChunks> shotBuffers =
             new HashMap<String, ShotChunks>();
-    /** Controlled end: rate limit, at most one capture per 3s. */
+    /** Controlled end: last accessibility capture (patrol OR live
+     *  frame) — only for respecting the system interval limit. */
     private volatile long lastScreenshotAt;
+    /** Controlled end: last patrol capture only (v1.1.0). Live frames
+     *  must never make patrol look "too frequent": patrol pre-empts
+     *  the live stream instead of being refused by it. */
+    private volatile long lastPatrolAt;
     /** Controlled end: dedupe QoS 1 redelivery; cache last screenshot
      *  chunk JSONs ~240s for missing-chunk resend. */
     private volatile String shotInProgressRequestId = "";
@@ -170,6 +175,80 @@ public class GuardService extends Service {
         String[] parts;
         int received;
     }
+
+    // ---------- live screen stream （实时画面， LAN only) ----------
+    // Monitor end statics for the fullscreen viewer. Frames are
+    // held in memory only (latest JPEG), never written to disk.
+    static volatile String liveSessionId = "";
+    static volatile String liveDeviceId = "";
+    static volatile String liveDeviceName = "";
+    static volatile long liveStartedAt;
+    static volatile long liveFirstFrameAt;
+    static volatile long liveLastFrameAt;
+    static volatile long liveFrameSeq;
+    static volatile long liveFrameCount;
+    /** "" / "connecting" / "streaming" / "error" */
+    static volatile String liveState = "";
+    static volatile String liveError = "";
+    static volatile String liveStatusNote = "";
+    static volatile byte[] liveFrameJpeg;
+    /** Live mode of the current viewing session (v1.2.0):
+     *  LiveStream.MODE_SILENT / MODE_HD. */
+    static volatile String liveMode = LiveStream.MODE_SILENT;
+    /** Monitor end HD decoder (frames fed off the LAN reader
+     *  thread, rendered to the viewer's SurfaceView). */
+    private static volatile HdPlayer hdPlayer;
+    // Controlled end: one outgoing stream at a time.
+    private volatile String liveOutSessionId = "";
+    private volatile String liveOutMode = LiveStream.MODE_SILENT;
+    private volatile String liveOutRequesterId = "";
+    private volatile long liveOutStartedAt;
+    private volatile long liveOutSeq;
+    private volatile int liveOutFailures;
+    private volatile long liveOutLastStatusAt;
+    private volatile long lastHdConsentLaunchAt;
+    /** HD consent stage on this (controlled) device, for the
+     *  monitor note + diagnostics (v1.2.4). */
+    private volatile String hdConsentStage = "";
+    private volatile String hdLaunchError = "";
+    private volatile String hdPromptSessionId = "";
+    /** Recently refused/timed-out HD session: late duplicates
+     *  must not re-pop the prompt the child just refused. */
+    private volatile String endedHdSessionId = "";
+    private volatile long endedHdAt;
+    private volatile String lastLiveOutSessionId = "";
+    private volatile long lastDualAckAt;
+    private final LiveStream.Pacer livePacer = new LiveStream.Pacer();
+    private final Runnable liveFrameRunnable = new Runnable() {
+        @Override public void run() { captureLiveFrame(); }
+    };
+    // Monitor end: live-start LAN reconnect retries (v1.1.0). A stale
+    // half-open socket must not refuse the feature outright: we
+    // rediscover/reconnect for a few seconds inside the viewer.
+    private volatile int liveStartAttempts;
+    private volatile long liveStartSentAt;
+    /** First unacked live_start write: the half-open deadline runs
+     *  from here, NOT from the last resend (v1.2.1 root cause: each
+     *  2s resend refreshed the deadline, so force-reconnect never
+     *  fired and the viewer just timed out as "已断开"). */
+    private volatile long liveFirstUnackedAt;
+    private volatile long liveAckAt;
+    private volatile boolean liveStartedAck;
+    /** Stage trail for concrete errors / copyable diagnostics. */
+    static volatile String liveStage = "";
+    static volatile long liveDroppedFrames;
+    static volatile String liveDropReason = "";
+    private volatile long liveResumeFrameBase = -1;
+    private volatile long liveLastSignalAt;
+    // Controlled end: live session signalled via relay, waiting for
+    // the LAN link to form (reverse connect) before frames start.
+    private volatile String pendingLiveSessionId = "";
+    private volatile String pendingLiveRequesterId = "";
+    private volatile String pendingLiveMode = LiveStream.MODE_SILENT;
+    private volatile long pendingLiveAt;
+    private final Runnable liveStartRetryRunnable = new Runnable() {
+        @Override public void run() { retryLiveStart(); }
+    };
 
     // ---------- blacklist management （黑名单管理， v2.4) ----------
     // Control end reassembles chunked app-list replies by requestId
@@ -230,6 +309,10 @@ public class GuardService extends Service {
         String role = "";
         String host = "";
         int port;
+        /** Alternate LAN IPs for this peer (v1.2.1): dial tries each. */
+        final java.util.List<String> altHosts =
+                java.util.Collections.synchronizedList(
+                        new ArrayList<String>());
         long firstSeen;
         long lastBeacon;
         long lastLogAt;
@@ -241,12 +324,46 @@ public class GuardService extends Service {
         volatile long connectedSince;
         volatile long lastRx;
         volatile long lastPingSent;
+        volatile long lastConnectAttemptAt;
+        volatile long connectingSince;
+        volatile long lastConnectOkAt;
+        volatile String lastConnectError = "";
+        /** v1.2.2 diagnostics: socket replacements + why the last
+         *  link closed, so one copied diagnostic shows churn. */
+        volatile int linkReplacements;
+        volatile int linkCloses;
+        volatile int dupRejected;
+        volatile String lastCloseReason = "";
+        volatile long lastCloseAt;
+        /** v1.2.3: why the peer rejected our last dial (reject
+         *  frame), and reconnect-storm backoff state. */
+        volatile String lastRejectReason = "";
+        volatile long lastRejectAt;
+        volatile int consecutiveFailures;
+        volatile long nextConnectAllowedAt;
         final Object writeLock = new Object();
-        final ConcurrentHashMap<String, CountDownLatch> ackWaiters =
-                new ConcurrentHashMap<String, CountDownLatch>();
+        final ConcurrentHashMap<String, AckWaiter> ackWaiters =
+                new ConcurrentHashMap<String, AckWaiter>();
+    }
+    /** acked only set by a real ack frame; close/replace wakes
+     *  the waiter without claiming delivery (reviewer P1). */
+    static class AckWaiter {
+        final CountDownLatch latch = new CountDownLatch(1);
+        volatile boolean acked;
     }
     private final ConcurrentHashMap<String, LanPeer> lanPeers =
             new ConcurrentHashMap<String, LanPeer>();
+    /** v1.2.3: ALL LAN socket writes run on this single writer
+     *  thread. writeLanFrame used to write inline on the caller's
+     *  thread — ping from the main-thread poll handler, live_start
+     *  from the UI/retry handler — throwing
+     *  NetworkOnMainThreadException, which closeLanPeer treated
+     *  as a dead link: we killed our own healthy connection every
+     *  few seconds (310 disconnects), then redialled in a storm. */
+    private final LinkedBlockingDeque<Runnable> lanWriteQueue =
+            new LinkedBlockingDeque<Runnable>(128);
+    private volatile Thread lanWriterThread;
+    private volatile long lastBeaconBurstAt;
     private final LanProtocol.Dedupe dedupe =
             new LanProtocol.Dedupe(2000, 10 * 60 * 1000L);
     private volatile int lanGeneration;
@@ -268,6 +385,7 @@ public class GuardService extends Service {
             java.util.Collections.synchronizedSet(
                     new java.util.HashSet<Network>());
     private long lastForceReconnectAt;
+    private volatile String lastOwnLanIp = "";
     private final Runnable forceReconnectRunnable = new Runnable() {
         @Override public void run() { doForceReconnect(); }
     };
@@ -304,7 +422,9 @@ public class GuardService extends Service {
             this.topic = topic; this.json = json; this.kind = kind;
             this.refId = refId == null ? "" : refId;
         }
-        boolean droppable() { return "state".equals(kind); }
+        boolean droppable() {
+            return "state".equals(kind) || "live_ack".equals(kind);
+        }
         /** Everything except heartbeat/state goes QoS 1: commands, acks,
          *  alerts and screenshot chunks must not vanish silently the way
          *  QoS 0 bursts did on public brokers. */
@@ -1223,6 +1343,8 @@ public class GuardService extends Service {
         shotTransport = "";
         shotCacheAt = 0;
         synchronized (shotBuffers) { shotBuffers.clear(); }
+        stopLiveOut("");
+        clearLiveViewState();
     }
 
     // ---------- screenshot: control-end entry points ----------
@@ -1342,6 +1464,1736 @@ public class GuardService extends Service {
         GuardService s = instance;
         if (s != null) s.broadcastUpdate();
         return true;
+    }
+
+    // ---------- live screen stream: control end ----------
+
+    static boolean liveViewActive() {
+        return liveSessionId.length() > 0;
+    }
+
+    private static void clearLiveViewState() {
+        GuardService svc = instance;
+        if (svc != null) {
+            svc.handler.removeCallbacks(svc.liveStartRetryRunnable);
+            svc.liveStartAttempts = 0;
+        }
+        liveSessionId = "";
+        liveDeviceId = "";
+        liveDeviceName = "";
+        liveStartedAt = 0;
+        liveFirstFrameAt = 0;
+        liveLastFrameAt = 0;
+        liveFrameSeq = 0;
+        liveFrameCount = 0;
+        liveState = "";
+        liveError = "";
+        liveStatusNote = "";
+        liveStage = "";
+        liveFrameJpeg = null;
+        liveMode = LiveStream.MODE_SILENT;
+        HdPlayer player = hdPlayer;
+        hdPlayer = null;
+        if (player != null) player.release();
+    }
+
+    /** Viewer surface lifecycle (HD mode). */
+    static void attachHdSurface(android.view.Surface surface) {
+        HdPlayer player = hdPlayer;
+        if (player == null) {
+            player = new HdPlayer();
+            hdPlayer = player;
+        }
+        player.attachSurface(surface);
+    }
+
+    static void detachHdSurface(android.view.Surface surface) {
+        HdPlayer player = hdPlayer;
+        if (player != null) player.detachSurface(surface);
+    }
+
+    static int hdVideoWidth() {
+        HdPlayer player = hdPlayer;
+        return player == null ? 0 : player.videoWidth();
+    }
+
+    static int hdVideoHeight() {
+        HdPlayer player = hdPlayer;
+        return player == null ? 0 : player.videoHeight();
+    }
+
+    static long hdRenderedFrames() {
+        HdPlayer player = hdPlayer;
+        return player == null ? 0 : player.renderedFrames();
+    }
+
+    /** Decoder lost sync / surface recreated: ask tablet for a
+     *  fresh keyframe over the LAN link. */
+    static void requestHdKeyframe() {
+        GuardService s = instance;
+        if (s == null || !liveViewActive()
+                || !LiveStream.isHd(liveMode)) return;
+        try {
+            JSONObject cmd = new JSONObject();
+            cmd.put("action", "live_hd_keyframe");
+            cmd.put("targetDeviceId", liveDeviceId);
+            cmd.put("sessionId", liveSessionId);
+            cmd.put("ts", System.currentTimeMillis());
+            s.sendLanDirect(liveDeviceId, Config.cmdTopic(s), cmd);
+        } catch (Exception ignored) {}
+    }
+
+    /**
+     * Control end: start the LAN-only live view of one selected
+     * device. Returns "" on success, else a plain-language error.
+     * The start command itself goes direct over the LAN link (never
+     * the MQTT relay), so an old-version tablet simply never
+     * answers and the viewer times out with an update hint.
+     * Password level matches screenshot patrol (same scope).
+     */
+    static String startLiveView(Context ctx, String deviceId,
+                                String deviceName) {
+        return startLiveView(ctx, deviceId, deviceName,
+                LiveStream.MODE_SILENT);
+    }
+
+    static String startLiveView(Context ctx, String deviceId,
+                                String deviceName, String mode) {
+        GuardService s = instance;
+        if (s == null) return "服务还没启动，等几秒再试";
+        if (Config.TRANSPORT_INTERNET.equals(Config.transportMode(ctx))) {
+            return "实时画面只在局域网可用：当前通信方式是“仅互联网”，"
+                    + "请切到“自动”或“局域网”，并让两台设备连同一个 Wi-Fi";
+        }
+        // Replace any previous session (device switch / re-tap).
+        stopLiveView(ctx);
+        liveSessionId = UUID.randomUUID().toString();
+        liveDeviceId = deviceId;
+        liveDeviceName = deviceName;
+        liveStartedAt = System.currentTimeMillis();
+        liveFirstFrameAt = 0;
+        liveLastFrameAt = 0;
+        liveFrameSeq = 0;
+        liveFrameCount = 0;
+        liveState = "connecting";
+        liveError = "";
+        liveStatusNote = "";
+        liveFrameJpeg = null;
+        liveMode = LiveStream.isHd(mode)
+                ? LiveStream.MODE_HD : LiveStream.MODE_SILENT;
+        s.liveStartAttempts = 0;
+        s.liveStartSentAt = 0;
+        s.liveFirstUnackedAt = 0;
+        s.liveAckAt = 0;
+        s.liveStartedAck = false;
+        s.liveResumeFrameBase = -1;
+        s.liveLastSignalAt = 0;
+        liveStage = "开始连接";
+        liveDroppedFrames = 0;
+        liveDropReason = "";
+        appendLog(ctx, "【" + deviceName + "】📺 开始看实时画面（"
+                + (LiveStream.isHd(liveMode)
+                        ? "高清模式，局域网" : "静默模式，局域网")
+                + "）");
+        // v1.1.0: never refuse just because the cached link looks
+        // down or the first write hits a half-open socket (the tab
+        // can show WiFi from the same stale link). Open the viewer
+        // and rediscover/reconnect for a few seconds; only then
+        // explain. The start command still only ever goes direct
+        // over LAN, never the relay.
+        // v1.2.1: establish on every path at once, even when a link
+        // already looks up (diagnostics can show 已直连 while the
+        // live request still dies): direct live_start, beacon burst
+        // + forced dial of known candidates, and relay signalling
+        // with our candidate IPs so the peer dials us back too.
+        // Frames still only ever travel the LAN link.
+        boolean sent = s.trySendLiveStart();
+        liveStage = sent ? "请求已发出，等待设备确认"
+                : "暂无直连，正在建立局域网连接";
+        liveStatusNote = sent ? "已发出请求，等待设备回应…"
+                : "正在建立局域网直连…";
+        s.kickLanReconnect(deviceId);
+        s.sendLiveConnectSignal();
+        s.handler.postDelayed(s.liveStartRetryRunnable, 1500L);
+        s.broadcastUpdate();
+        return "";
+    }
+
+    /** One live_start attempt over the current LAN link. */
+    private boolean trySendLiveStart() {
+        if (!liveViewActive()) return false;
+        try {
+            JSONObject cmd = new JSONObject();
+            cmd.put("action", "live_start");
+            cmd.put("targetDeviceId", liveDeviceId);
+            cmd.put("sessionId", liveSessionId);
+            cmd.put("mode", liveMode);
+            cmd.put("ts", System.currentTimeMillis());
+            boolean ok = sendLanDirect(liveDeviceId,
+                    Config.cmdTopic(this), cmd);
+            if (ok) {
+                liveStartSentAt = System.currentTimeMillis();
+                if (liveFirstUnackedAt == 0) {
+                    liveFirstUnackedAt = liveStartSentAt;
+                }
+            }
+            return ok;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /**
+     * Signalling only (v1.1.1): ask the controlled end, over
+     * whatever channel currently reaches it (LAN queue or MQTT
+     * relay), to reverse-connect to us on the LAN and then start
+     * the live session. Frames themselves never travel the relay:
+     * the controlled end only starts capturing once a LAN link to
+     * the requester is registered. In 仅局域网 mode with no link
+     * this simply queues/drops and discovery+direct connect carry
+     * the recovery instead.
+     */
+    private void sendLiveConnectSignal() {
+        if (!liveViewActive()) return;
+        long nowMs = System.currentTimeMillis();
+        if (nowMs - liveLastSignalAt < 4000L) return;
+        liveLastSignalAt = nowMs;
+        try {
+            JSONObject cmd = new JSONObject();
+            cmd.put("action", "live_connect_request");
+            cmd.put("targetDeviceId", liveDeviceId);
+            cmd.put("sessionId", liveSessionId);
+            cmd.put("mode", liveMode);
+            cmd.put("monitorIp", ownLanIp());
+            JSONArray ips = new JSONArray();
+            for (String ip : ownLanIps()) ips.put(ip);
+            cmd.put("monitorIps", ips);
+            cmd.put("monitorPort", lanServerPort);
+            cmd.put("ts", System.currentTimeMillis());
+            publishEncrypted(Config.cmdTopic(this), cmd.toString(),
+                    "command");
+        } catch (Exception ignored) {}
+    }
+
+    /** This device's LAN IPv4 candidates, best first (v1.2.1):
+     *  wlan/eth private addresses only — never VPN/cellular, whose
+     *  address a peer cannot dial and which used to overwrite the
+     *  good known address via state reports. */
+    java.util.List<String> ownLanIps() {
+        java.util.List<String[]> ranked = new ArrayList<String[]>();
+        try {
+            java.util.Enumeration<NetworkInterface> ifs =
+                    NetworkInterface.getNetworkInterfaces();
+            while (ifs != null && ifs.hasMoreElements()) {
+                NetworkInterface ni = ifs.nextElement();
+                if (!ni.isUp() || ni.isLoopback()) continue;
+                String name = ni.getName() == null ? "" : ni.getName();
+                int rank = LanProtocol.interfaceRank(name);
+                if (rank < 0) continue;
+                java.util.Enumeration<InetAddress> addrs =
+                        ni.getInetAddresses();
+                while (addrs.hasMoreElements()) {
+                    InetAddress a = addrs.nextElement();
+                    if (a.isLoopbackAddress()
+                            || !(a instanceof java.net.Inet4Address)) {
+                        continue;
+                    }
+                    String ip = a.getHostAddress();
+                    if (LanProtocol.isPrivateIpv4(ip)) {
+                        ranked.add(new String[]{
+                                String.valueOf(rank), ip});
+                    }
+                }
+            }
+        } catch (Exception ignored) {}
+        Collections.sort(ranked, new Comparator<String[]>() {
+            @Override public int compare(String[] a, String[] b) {
+                return a[0].compareTo(b[0]);
+            }
+        });
+        java.util.List<String> ips = new ArrayList<String>();
+        for (String[] r : ranked) ips.add(r[1]);
+        return LanProtocol.cleanCandidates(ips);
+    }
+
+    String ownLanIp() {
+        java.util.List<String> ips = ownLanIps();
+        return ips.isEmpty() ? "" : ips.get(0);
+    }
+
+    /** Wi-Fi/ethernet Network to bind LAN sockets to, so a VPN TUN
+     *  cannot capture LAN traffic even if per-app bypass is off or
+     *  misconfigured (v1.2.1). Null when no such network. */
+    private Network wifiNetwork() {
+        try {
+            ConnectivityManager cm = (ConnectivityManager)
+                    getSystemService(CONNECTIVITY_SERVICE);
+            if (cm == null) return null;
+            Network best = null;
+            for (Network n : cm.getAllNetworks()) {
+                NetworkCapabilities caps =
+                        cm.getNetworkCapabilities(n);
+                if (caps == null) continue;
+                if (caps.hasTransport(
+                        NetworkCapabilities.TRANSPORT_VPN)) continue;
+                if (caps.hasTransport(
+                        NetworkCapabilities.TRANSPORT_WIFI)) return n;
+                if (caps.hasTransport(
+                        NetworkCapabilities.TRANSPORT_ETHERNET)) {
+                    best = n;
+                }
+            }
+            return best;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private void bindToWifi(Socket socket) {
+        try {
+            Network n = wifiNetwork();
+            if (n != null) n.bindSocket(socket);
+        } catch (Exception ignored) {
+            // Binding refused (lockdown VPN etc.): plain routing
+            // may still work via per-app bypass; do not fail here.
+        }
+    }
+
+    private void bindToWifi(DatagramSocket socket) {
+        try {
+            Network n = wifiNetwork();
+            if (n != null) n.bindSocket(socket);
+        } catch (Exception ignored) {}
+    }
+
+    /** Connected peer id with this display name (stale duplicate
+     *  registry entries share a name; live view should use the
+     *  device that is actually直连）. "" if none/ambiguous. */
+    static String connectedPeerIdForName(String name,
+                                         String excludeId) {
+        GuardService s = instance;
+        if (s == null || name == null) return "";
+        String found = "";
+        for (LanPeer p : s.lanPeers.values()) {
+            if (p.connected && name.equals(p.name)
+                    && !p.id.equals(excludeId)) {
+                if (found.length() > 0) return "";
+                found = p.id;
+            }
+        }
+        return found;
+    }
+
+    static boolean peerKnownAddress(String deviceId) {
+        GuardService s = instance;
+        if (s == null) return false;
+        LanPeer p = s.lanPeers.get(deviceId);
+        return p != null && p.host.length() > 0 && p.port > 0;
+    }
+
+    private static String agoText(long at) {
+        if (at <= 0) return "从未";
+        long sec = Math.max(0,
+                (System.currentTimeMillis() - at) / 1000L);
+        if (sec < 60) return sec + " 秒前";
+        if (sec < 3600) return (sec / 60) + " 分钟前";
+        return (sec / 3600) + " 小时前";
+    }
+
+    /** Plain-language LAN diagnostic for settings + live errors. */
+    static String lanDiagnosticsText(Context ctx) {
+        GuardService s = instance;
+        StringBuilder sb = new StringBuilder();
+        sb.append("本机局域网地址：");
+        if (s == null) {
+            sb.append("服务未启动");
+            return sb.toString();
+        }
+        String ip = s.ownLanIp();
+        sb.append(ip.length() > 0 ? ip : "没拿到（Wi-Fi 没连？）");
+        if (s.lanServerPort > 0) sb.append("，监听端口 ")
+                .append(s.lanServerPort);
+        sb.append("\n通信方式：").append(Config.transportModeLabel(ctx));
+        sb.append("\nVPN：").append(vpnActive(ctx)
+                ? "开着（可能拦局域网流量）" : "没开");
+        sb.append("\n互联网中转：").append(mqttConnected
+                ? "已连接" : "未连接");
+        if (s.lanPeers.isEmpty()) {
+            sb.append("\n\n还没发现任何局域网设备。")
+              .append("确认两台设备连同一个 Wi-Fi，")
+              .append("路由器没开 AP 隔离/访客网络隔离。");
+        }
+        java.util.List<LanPeer> peers =
+                new ArrayList<LanPeer>(s.lanPeers.values());
+        Collections.sort(peers, new Comparator<LanPeer>() {
+            @Override public int compare(LanPeer a, LanPeer b) {
+                if (a.connected != b.connected) {
+                    return a.connected ? -1 : 1;
+                }
+                return Long.compare(b.lastRx, a.lastRx);
+            }
+        });
+        if (liveSessionId.length() > 0 || liveStage.length() > 0) {
+            sb.append("\n实时画面目标：")
+              .append(liveDeviceName.length() > 0
+                      ? liveDeviceName : "（无）");
+            if (liveDeviceId.length() > 6) {
+                sb.append("（编号尾号 ").append(liveDeviceId
+                        .substring(liveDeviceId.length() - 6))
+                  .append("）");
+            }
+            sb.append("，模式：").append(LiveStream.isHd(liveMode)
+                    ? "高清" : "静默");
+            if (liveStartedAt > 0) {
+                sb.append("，会话已持续 ").append(Math.max(0,
+                        (System.currentTimeMillis() - liveStartedAt)
+                                / 1000L)).append(" 秒");
+            }
+            sb.append("\n实时画面确认：").append(s.liveStartedAck
+                    ? "设备已确认" : "设备还没确认");
+            sb.append("，已收帧 ").append(liveFrameCount);
+            if (liveDroppedFrames > 0) {
+                sb.append("，丢弃帧 ").append(liveDroppedFrames)
+                  .append("（").append(liveDropReason).append("）");
+            }
+        }
+        if (liveStage.length() > 0) {
+            sb.append("\n实时画面阶段：").append(liveStage);
+        }
+        if (s.hdConsentStage.length() > 0
+                || s.hdLaunchError.length() > 0) {
+            sb.append("\n本机高清确认阶段：")
+              .append(s.hdConsentStage.length() > 0
+                      ? s.hdConsentStage : "（无）");
+            if (s.hdLaunchError.length() > 0) {
+                sb.append("\n高清确认最近问题：")
+                  .append(s.hdLaunchError);
+            }
+            NotificationManager nm = (NotificationManager)
+                    ctx.getSystemService(NOTIFICATION_SERVICE);
+            sb.append("\n通知权限：").append(nm != null
+                    && nm.areNotificationsEnabled()
+                    ? "已开启" : "未开启");
+            if (Build.VERSION.SDK_INT >= 34) {
+                sb.append("，全屏通知权限：").append(nm != null
+                        && nm.canUseFullScreenIntent()
+                        ? "已开启" : "未开启（权限页可打开）");
+            }
+            sb.append("，无障碍悬浮卡：").append(
+                    GuardAccessibilityService.isHdPromptShowing()
+                    ? "正在显示" : "未显示");
+        }
+        for (LanPeer peer : peers) {
+            boolean stale = !peer.connected
+                    && peer.host.length() == 0
+                    && peer.lastBeacon == 0 && peer.lastRx == 0;
+            sb.append("\n\n「").append(peer.name.length() > 0
+                    ? peer.name : peer.id).append("」");
+            if (stale) {
+                sb.append("（旧记录，从未直连；不用可在设置里删除设备）");
+            }
+            sb.append("\n· 直连状态：").append(peer.connected
+                    ? "已直连" : peer.connecting ? "连接中" : "未直连");
+            sb.append("\n· 已知地址：").append(
+                    peer.host.length() > 0
+                            ? peer.host + ":" + peer.port : "不知道");
+            if (!peer.altHosts.isEmpty()) {
+                sb.append("，备选 ").append(peer.altHosts.toString());
+            }
+            sb.append("\n· 设备编号尾号：").append(
+                    peer.id.length() > 6
+                            ? peer.id.substring(peer.id.length() - 6)
+                            : peer.id);
+            sb.append("\n· 最近发现（信标）：")
+              .append(agoText(peer.lastBeacon));
+            sb.append("\n· 最近收到数据：").append(agoText(peer.lastRx));
+            sb.append("\n· 最近连接尝试：")
+              .append(agoText(peer.lastConnectAttemptAt));
+            sb.append("\n· 连接替换次数：")
+              .append(peer.linkReplacements)
+              .append("，断开次数：").append(peer.linkCloses)
+              .append("，拒绝重复连接：").append(peer.dupRejected)
+              .append("，本机是指定拨号方：")
+              .append(LanProtocol.isDesignatedInitiator(
+                      Config.deviceId(ctx), peer.id) ? "是" : "否")
+              .append("，当前连接由本机拨出：")
+              .append(peer.connected
+                      ? (peer.initiatedByMe ? "是" : "否") : "（未连接）");
+            if (peer.lastCloseReason.length() > 0) {
+                sb.append("\n· 最近断开原因：")
+                  .append(peer.lastCloseReason)
+                  .append("（").append(agoText(peer.lastCloseAt))
+                  .append("）");
+            }
+            if (peer.lastRejectReason.length() > 0) {
+                sb.append("\n· 对方拒绝原因：")
+                  .append(peer.lastRejectReason)
+                  .append("（").append(agoText(peer.lastRejectAt))
+                  .append("）");
+            }
+            if (peer.consecutiveFailures > 0) {
+                sb.append("\n· 连续连接失败：")
+                  .append(peer.consecutiveFailures)
+                  .append(" 次（已自动放慢重试，避免卡顿）");
+            }
+            if (peer.lastConnectError.length() > 0) {
+                sb.append("\n· 最近连接失败原因：")
+                  .append(peer.lastConnectError);
+            }
+        }
+        return sb.toString();
+    }
+
+    /** Kick rediscovery for every known peer (diagnostic retry). */
+    static void kickAllLanReconnect() {
+        GuardService s = instance;
+        if (s == null) return;
+        s.sendBeaconBurst();
+        for (LanPeer peer : s.lanPeers.values()) {
+            if (!peer.connected) {
+                peer.nextConnectAllowedAt = 0;
+                peer.consecutiveFailures = 0;
+                peer.firstSeen = Math.min(peer.firstSeen,
+                        System.currentTimeMillis() - 10000L);
+                s.maybeConnectPeer(peer, s.lanGeneration);
+            }
+        }
+    }
+
+    /** Rediscover + reconnect to one peer right now (live start /
+     *  stale link): fresh beacon so the peer also finds us, and a
+     *  direct connect attempt to its last known address without
+     *  waiting for the designated-initiator delay. */
+    private void kickLanReconnect(String deviceId) {
+        sendBeaconBurst();
+        LanPeer peer = lanPeers.get(deviceId);
+        if (peer == null || peer.connected) return;
+        // Explicit user action (live start): cap remaining
+        // backoff at 2s so a tap is never blocked 30s.
+        long cap = System.currentTimeMillis() + 2000L;
+        if (peer.nextConnectAllowedAt > cap) {
+            peer.nextConnectAllowedAt = cap;
+        }
+        // v1.2.2: never force-dial from both ends at once. Only
+        // the designated initiator (smaller deviceId) dials; the
+        // other end beacons and accepts. Simultaneous dialling
+        // created duplicate links whose rejection EOF read as a
+        // fresh flash-disconnect, forever. Fallback: if the
+        // designated side has not connected within 8s of first
+        // sight / last close, maybeConnectPeer lets us dial too.
+        if (LanProtocol.isDesignatedInitiator(
+                Config.deviceId(this), peer.id)) {
+            maybeConnectPeer(peer, lanGeneration, true);
+        } else {
+            maybeConnectPeer(peer, lanGeneration, false);
+        }
+    }
+
+    private void retryLiveStart() {
+        if (!liveViewActive()) return;
+        long now = System.currentTimeMillis();
+        // Resumed after a mid-stream flap (silent): done once a
+        // fresh frame lands.
+        if (liveResumeFrameBase >= 0
+                && liveFrameCount > liveResumeFrameBase) {
+            liveResumeFrameBase = -1;
+            liveStatusNote = "";
+            broadcastUpdate();
+            return;
+        }
+        if (liveStartedAck && liveFirstFrameAt > 0
+                && liveResumeFrameBase < 0) {
+            return; // streaming; link-loss path re-arms if needed
+        }
+        if (liveStartedAck && LiveStream.isHd(liveMode)) {
+            // HD consent may be waiting on the tap; resending
+            // every tick would re-pop the dialog. But a stall
+            // (capture died on a flap) must resend eventually:
+            // controlled end relaunches consent throttled.
+            long ref = Math.max(liveAckAt, liveLastFrameAt);
+            if (now - ref > 15000L) {
+                liveStage = "高清画面停滞，正在重新请求";
+                trySendLiveStart();
+                liveAckAt = now;
+            } else {
+                liveStage = "设备已确认，等待点“允许”共享屏幕";
+            }
+            handler.postDelayed(liveStartRetryRunnable, 2000L);
+            return;
+        }
+        // Half-open: writes succeed into the kernel buffer but no
+        // ack ever comes. Deadline from the FIRST unacked write
+        // (v1.2.1); force the link down and rebuild both ways.
+        if (!liveStartedAck && liveFirstUnackedAt > 0
+                && now - liveFirstUnackedAt > 5000L) {
+            LanPeer peer = lanPeers.get(liveDeviceId);
+            // v1.2.2: data still arriving = link alive; only the
+            // app-level ack is missing. Closing a healthy link
+            // here manufactured the endless 闪断 loop (close ->
+            // reconnect -> resend -> no ack -> close...). Only a
+            // true stall (nothing received since the send) is a
+            // half-open socket worth tearing down.
+            if (peer != null && peer.connected
+                    && LanProtocol.shouldCloseOnAckTimeout(
+                            peer.lastRx, liveFirstUnackedAt, now)) {
+                liveStage = "请求发出后一直没收到任何数据，判定假连接并重连";
+                closeLanPeer(peer, peer.socket, "无确认且无数据（假连接）");
+                liveFirstUnackedAt = 0;
+                liveStartSentAt = 0;
+            } else if (peer != null && peer.connected) {
+                liveStage = "直连是通的（数据在来），但设备还没确认实时画面请求";
+            }
+        }
+        boolean sent = trySendLiveStart();
+        liveStartAttempts++;
+        if (!sent) {
+            kickLanReconnect(liveDeviceId);
+        }
+        sendLiveConnectSignal();
+        long budgetMs = LiveStream.isHd(liveMode)
+                ? 70000L : 40000L;
+        if (now - liveStartedAt > budgetMs && !liveStartedAck) {
+            try {
+                JSONObject stop = new JSONObject();
+                stop.put("action", "live_stop");
+                stop.put("targetDeviceId", liveDeviceId);
+                stop.put("sessionId", liveSessionId);
+                stop.put("ts", now);
+                sendLanDirect(liveDeviceId, Config.cmdTopic(this), stop);
+                publishEncrypted(Config.cmdTopic(this),
+                        stop.toString(), "command");
+            } catch (Exception ignored) {}
+            liveState = "error";
+            liveError = liveFailureReason()
+                    + "\n\n"
+                    + lanDiagnosticsText(this);
+            liveStage = "连接失败";
+            liveSessionId = "";
+            broadcastUpdate();
+            return;
+        }
+        if (liveStartedAck) {
+            liveStage = "设备已确认，等待第一帧画面";
+            liveStatusNote = "设备已确认，等待画面…";
+        } else if (sent) {
+            liveStage = "请求已发出，等待设备确认（第 "
+                    + liveStartAttempts + " 次）";
+            liveStatusNote = "已发出请求，等待设备回应…（"
+                    + liveStartAttempts + "）";
+        } else {
+            LanPeer peer = lanPeers.get(liveDeviceId);
+            liveStage = peer == null || peer.host.length() == 0
+                    ? "还没找到这台设备的局域网地址，正在发现"
+                    : "正在拨号 " + peer.host + ":" + peer.port;
+            liveStatusNote = "正在建立局域网直连…（"
+                    + liveStartAttempts + "）";
+        }
+        broadcastUpdate();
+        handler.postDelayed(liveStartRetryRunnable, 1500L);
+    }
+
+    /** Concrete failure reason from the same peer state diagnostics
+     *  shows — never a generic "已断开" (v1.2.1). */
+    private String liveFailureReason() {
+        LanPeer peer = lanPeers.get(liveDeviceId);
+        String name = liveDeviceName.length() > 0
+                ? liveDeviceName : "设备";
+        if (peer == null || (peer.host.length() == 0
+                && peer.lastBeacon == 0)) {
+            return "一直没找到「" + name + "」的局域网地址："
+                    + "它可能没连同一个 Wi-Fi，或选中的是旧设备记录"
+                    + "（顶部标签换一台同名设备试试）";
+        }
+        if (!peer.connected) {
+            String err = peer.lastConnectError.length() > 0
+                    ? "最近拨号 " + peer.host + ":" + peer.port
+                            + " 失败：" + peer.lastConnectError
+                    : "拨号 " + peer.host + ":" + peer.port
+                            + " 一直没连上";
+            return "局域网直连没建立起来。" + err
+                    + "。请确认两台连同一个 Wi-Fi（不是访客网络），"
+                    + "且被监控端学伴守护在运行";
+        }
+        if (!liveStartedAck) {
+            return "局域网直连是通的（" + peer.host + ":" + peer.port
+                    + "），但「" + name + "」一直没确认实时画面请求："
+                    + "请把被监控端更新到最新版，并确认它亮屏、"
+                    + "学伴守护监控服务在运行";
+        }
+        return "「" + name + "」已确认请求，但一直没有画面帧："
+                + "请确认它亮屏、无障碍已开启"
+                + (LiveStream.isHd(liveMode)
+                        ? "，并在设备上点“允许”共享屏幕" : "");
+    }
+
+    /** True if this device's active network is a VPN (its LAN
+     *  traffic may be tunnelled away from the home Wi-Fi). */
+    static boolean vpnActive(Context ctx) {
+        try {
+            ConnectivityManager cm = (ConnectivityManager)
+                    ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return false;
+            Network net = cm.getActiveNetwork();
+            if (net == null) return false;
+            NetworkCapabilities caps = cm.getNetworkCapabilities(net);
+            return caps != null && caps.hasTransport(
+                    NetworkCapabilities.TRANSPORT_VPN);
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /** Control end: stop the live view (viewer closed / timeout /
+     *  device switch). Best-effort LAN stop command; the controlled
+     *  end also stops on its own timeout or link loss. */
+    static void stopLiveView(Context ctx) {
+        GuardService svc0 = instance;
+        if (svc0 != null) {
+            svc0.handler.removeCallbacks(svc0.liveStartRetryRunnable);
+        }
+        if (!liveViewActive()) return;
+        GuardService s = instance;
+        String deviceId = liveDeviceId;
+        String sessionId = liveSessionId;
+        clearLiveViewState();
+        if (s != null && deviceId.length() > 0) {
+            try {
+                JSONObject cmd = new JSONObject();
+                cmd.put("action", "live_stop");
+                cmd.put("targetDeviceId", deviceId);
+                cmd.put("sessionId", sessionId);
+                cmd.put("ts", System.currentTimeMillis());
+                s.sendLanDirect(deviceId, Config.cmdTopic(ctx), cmd);
+                // Also via queue/relay: LAN-only stop is lost
+                // exactly when the link is down (reviewer P2).
+                s.publishEncrypted(Config.cmdTopic(ctx),
+                        cmd.toString(), "command");
+            } catch (Exception ignored) {}
+            s.broadcastUpdate();
+        }
+    }
+
+    /**
+     * Send one encrypted JSON straight to a LAN peer, bypassing the
+     * outbound queue: live frames must never queue behind (or block)
+     * commands/status, and must never fall back to the MQTT relay.
+     * Same wire format and AES-GCM encryption as queued messages;
+     * no ack wait (latest frame wins, a lost frame is just skipped).
+     * Returns false if the peer is not LAN-connected or write fails.
+     */
+    private boolean sendLanDirect(String peerId, String topic,
+                                  JSONObject obj) {
+        LanPeer peer = lanPeers.get(peerId);
+        if (peer == null || !peer.connected) return false;
+        byte[] key = Config.commKey(this);
+        if (key == null) return false;
+        try {
+            String msgId = UUID.randomUUID().toString();
+            obj.put("_mid", msgId);
+            obj.put("_from", Config.deviceId(this));
+            obj.put("_ts", System.currentTimeMillis());
+            obj.put("_v", 23);
+            String encrypted = Crypto.encryptToBase64(key, obj.toString());
+            String frame = "msg|" + msgId + "|0|" + topic + "|" + encrypted;
+            return writeLanFrame(peer, frame);
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /** Control end: live_* messages from the controlled end. */
+    private void handleLiveMessage(JSONObject obj) {
+        String type = obj.optString("type", "");
+        String fromId = obj.optString("deviceId", "");
+        String sessionId = obj.optString("sessionId", "");
+        // Wrong device / stale session: never show it, but count it
+        // so diagnostics can say frames arrived and were dropped.
+        if (!liveViewActive() || !fromId.equals(liveDeviceId)
+                || !sessionId.equals(liveSessionId)) {
+            if (type.startsWith("live_")
+                    && !"live_started".equals(type)) {
+                liveDroppedFrames++;
+                liveDropReason = !liveViewActive()
+                        ? "会话已结束" : !fromId.equals(liveDeviceId)
+                        ? "设备编号不匹配" : "会话编号不匹配";
+            }
+            return;
+        }
+        String target = obj.optString("targetDeviceId", "");
+        if (target.length() > 0
+                && !target.equals(Config.deviceId(this))) {
+            return;
+        }
+        long now = System.currentTimeMillis();
+        if ("live_started".equals(type)) {
+            boolean alreadyStreaming = liveFirstFrameAt > 0;
+            liveStartedAck = true;
+            liveAckAt = now;
+            liveFirstUnackedAt = 0;
+            if (!alreadyStreaming) {
+                liveStage = "设备已确认，等待第一帧画面";
+                liveState = "connecting";
+                String note = obj.optString("note", "");
+                liveStatusNote = note.length() > 0 ? note : "";
+            }
+        } else if ("live_hd_frame".equals(type)) {
+            long seq = obj.optLong("seq", 0);
+            long captureTs = obj.optLong("ts", 0);
+            if (!LiveStream.acceptFrame(liveSessionId, sessionId, seq,
+                    liveFrameSeq, captureTs, now)) {
+                return;
+            }
+            String data = obj.optString("data", "");
+            if (data.length() == 0
+                    || data.length()
+                            > LiveStream.HD_MAX_ACCEPT_BYTES * 2) {
+                return;
+            }
+            byte[] nal;
+            try {
+                nal = Base64.decode(data, Base64.NO_WRAP);
+            } catch (Exception e) {
+                return;
+            }
+            if (nal == null || nal.length == 0
+                    || nal.length > LiveStream.HD_MAX_ACCEPT_BYTES) {
+                return;
+            }
+            HdPlayer.Frame frame = new HdPlayer.Frame();
+            frame.data = nal;
+            frame.ptsUs = obj.optLong("pts", 0);
+            frame.flags = obj.optInt("flags", 0);
+            frame.w = obj.optInt("w", 0);
+            frame.h = obj.optInt("h", 0);
+            frame.config = obj.optBoolean("config", false);
+            HdPlayer player = hdPlayer;
+            if (player == null) {
+                player = new HdPlayer();
+                hdPlayer = player;
+            }
+            player.feed(frame);
+            liveFrameSeq = seq;
+            liveFrameCount++;
+            if (liveFirstFrameAt == 0 && !frame.config) {
+                liveFirstFrameAt = now;
+                handler.removeCallbacks(liveStartRetryRunnable);
+            }
+            if (!frame.config) liveLastFrameAt = now;
+            liveState = "streaming";
+            liveError = "";
+            if (liveFirstFrameAt > 0) liveStatusNote = "";
+            // No broadcastUpdate per HD frame (30/s would churn
+            // the whole UI); ticker refreshes the viewer label.
+            return;
+        } else if ("live_frame".equals(type)
+                && LiveStream.isHd(liveMode)) {
+            // Old controlled version ignores mode and streams
+            // silent JPEGs: say so instead of a black HD viewer.
+            try {
+                JSONObject cmd = new JSONObject();
+                cmd.put("action", "live_stop");
+                cmd.put("targetDeviceId", liveDeviceId);
+                cmd.put("sessionId", liveSessionId);
+                cmd.put("ts", System.currentTimeMillis());
+                sendLanDirect(liveDeviceId, Config.cmdTopic(this), cmd);
+            } catch (Exception ignored) {}
+            liveState = "error";
+            liveError = "被监控端还是旧版本，不支持高清模式，"
+                    + "请把被监控端更新到 v1.2.0 后再试"
+                    + "（静默模式现在就能用）";
+            liveSessionId = "";
+        } else if ("live_frame".equals(type)) {
+            long seq = obj.optLong("seq", 0);
+            long captureTs = obj.optLong("ts", 0);
+            if (!LiveStream.acceptFrame(liveSessionId, sessionId, seq,
+                    liveFrameSeq, captureTs, now)) {
+                return;
+            }
+            String data = obj.optString("data", "");
+            if (data.length() == 0
+                    || data.length() > LiveStream.MAX_ACCEPT_BYTES * 2) {
+                return;
+            }
+            byte[] jpeg;
+            try {
+                jpeg = Base64.decode(data, Base64.NO_WRAP);
+            } catch (Exception e) {
+                return;
+            }
+            if (jpeg == null || jpeg.length == 0
+                    || jpeg.length > LiveStream.MAX_ACCEPT_BYTES) {
+                return;
+            }
+            liveFrameJpeg = jpeg;
+            liveFrameSeq = seq;
+            liveFrameCount++;
+            if (liveFirstFrameAt == 0) {
+                liveFirstFrameAt = now;
+                handler.removeCallbacks(liveStartRetryRunnable);
+            }
+            liveLastFrameAt = now;
+            liveState = "streaming";
+            liveError = "";
+            liveStatusNote = "";
+        } else if ("live_status".equals(type)) {
+            liveStatusNote = obj.optString("note", "");
+        } else if ("live_error".equals(type)
+                || "live_stopped".equals(type)) {
+            String note = obj.optString("note", "");
+            liveState = "error";
+            liveError = note.length() > 0 ? note
+                    : "实时画面已停止";
+            // Session is over on the other end; keep the error on
+            // screen but stop accepting frames for it.
+            liveSessionId = "";
+        }
+        broadcastUpdate();
+    }
+
+    // ---------- live screen stream: controlled end ----------
+
+    private void handleLiveStart(JSONObject cmd, boolean viaLan,
+                                 String requesterId) {
+        String sessionId = cmd.optString("sessionId", "");
+        if (sessionId.length() == 0 || requesterId == null
+                || requesterId.length() == 0) {
+            return;
+        }
+        if (sessionId.equals(endedHdSessionId)
+                && System.currentTimeMillis() - endedHdAt < 60000L
+                && !sessionId.equals(liveOutSessionId)) {
+            // Child just refused / timed out: a late duplicate
+            // must not pop the prompt again.
+            liveOutSessionId = sessionId;
+            liveOutRequesterId = requesterId;
+            sendLiveNote("live_error",
+                    "设备没有开始共享整个屏幕，高清画面没有开始。"
+                    + "可以改用静默模式");
+            liveOutSessionId = "";
+            liveOutRequesterId = "";
+            return;
+        }
+        String mode = LiveStream.isHd(cmd.optString("mode", ""))
+                ? LiveStream.MODE_HD : LiveStream.MODE_SILENT;
+        if (!viaLan) {
+            long cmdTs = cmd.optLong("ts", 0);
+            if (cmdTs > 0 && System.currentTimeMillis() - cmdTs
+                    > 60000L) {
+                return; // stale queued signal, user may have cancelled
+            }
+            // Signalling via relay: remember the session and
+            // reverse-connect on the LAN; frames only start once
+            // the LAN link registers (registerLanLink hook).
+            pendingLiveSessionId = sessionId;
+            pendingLiveRequesterId = requesterId;
+            pendingLiveMode = mode;
+            pendingLiveAt = System.currentTimeMillis();
+            LanPeer p = peerFor(requesterId);
+            int mport = cmd.optInt("monitorPort", 0);
+            java.util.List<String> cands = new ArrayList<String>();
+            JSONArray arr = cmd.optJSONArray("monitorIps");
+            if (arr != null) {
+                for (int i = 0; i < arr.length(); i++) {
+                    cands.add(arr.optString(i, ""));
+                }
+            }
+            cands.add(cmd.optString("monitorIp", ""));
+            cands = LanProtocol.cleanCandidates(cands);
+            if (!cands.isEmpty() && mport > 0) {
+                if (!p.connected) {
+                    p.host = cands.get(0);
+                    p.port = mport;
+                }
+                for (String c : cands) {
+                    if (!c.equals(p.host)
+                            && !p.altHosts.contains(c)) {
+                        p.altHosts.add(c);
+                    }
+                }
+                rememberKnownPeer(p);
+            }
+            // Already直连 to the requester: start now instead of
+            // waiting for a fresh link registration that may never
+            // come because the link never dropped (v1.2.1).
+            if (p.connected && p.socket != null) {
+                handleLiveStart(cmd, true, requesterId);
+                return;
+            }
+            kickLanReconnect(requesterId);
+            return;
+        }
+        LanPeer peer = peerFor(requesterId);
+        if (!peer.connected && peer.socket != null) {
+            // It arrived over a LAN socket, so a link exists even
+            // if our registry flag was cleared by a duplicate-link
+            // race; trust the arrival instead of silently dropping.
+            peer.connected = true;
+        }
+        if (!peer.connected) {
+            // Never silent-drop (v1.2.1): tell the monitor over the
+            // relay-capable note path and keep trying to dial back.
+            pendingLiveSessionId = sessionId;
+            pendingLiveRequesterId = requesterId;
+            pendingLiveMode = mode;
+            pendingLiveAt = System.currentTimeMillis();
+            liveOutSessionId = sessionId;
+            liveOutRequesterId = requesterId;
+            sendLiveNote("live_status",
+                    "设备收到请求，正在建立局域网直连…");
+            liveOutSessionId = "";
+            liveOutRequesterId = "";
+            kickLanReconnect(requesterId);
+            return;
+        }
+        if (sessionId.equals(liveOutSessionId)
+                && requesterId.equals(liveOutRequesterId)) {
+            // Duplicate live_start (monitor retry): re-ack only,
+            // unless HD capture died (flap) — then re-launch
+            // consent at most every 20s instead of zombie-waiting.
+            boolean hdDead = LiveStream.isHd(liveOutMode)
+                    && !HdCaptureService.isRunning();
+            sendLiveNote("live_started", hdDead
+                    ? "等待设备上点“允许”共享屏幕…" : "");
+            if (hdDead && !GuardAccessibilityService
+                    .isHdPromptShowing()
+                    && !sessionId.equals(
+                            HdConsentActivity.startedSessionId)
+                    && System.currentTimeMillis()
+                    - lastHdConsentLaunchAt > 65000L) {
+                // 65s: consent dialog/notification may still be
+                // pending (60s); relaunching earlier stacks a
+                // second dialog whose timeout kills capture.
+                lastHdConsentLaunchAt = System.currentTimeMillis();
+                launchHdConsent(sessionId, requesterId);
+            }
+            return;
+        }
+        if (liveOutSessionId.length() > 0
+                && !requesterId.equals(liveOutRequesterId)) {
+            // One stream at a time: tell the previous monitor why
+            // its picture stopped instead of leaving it frozen.
+            sendLiveNote("live_error",
+                    "另一台监控端开始看实时画面，这边已停止");
+        }
+        boolean sameSession = sessionId.equals(lastLiveOutSessionId)
+                || sessionId.equals(liveOutSessionId);
+        stopLiveOut("");
+        liveOutSessionId = sessionId;
+        liveOutRequesterId = requesterId;
+        liveOutMode = mode;
+        liveOutStartedAt = System.currentTimeMillis();
+        // Same session restarted after a flap: keep seq rising,
+        // monitor drops seq<=lastSeq (reviewer P1).
+        if (!sameSession) liveOutSeq = 0;
+        liveOutFailures = 0;
+        liveOutLastStatusAt = 0;
+        if (LiveStream.isHd(mode)) {
+            lastHdConsentLaunchAt = System.currentTimeMillis();
+            appendLog("📺 监控端请求高清实时画面（局域网，"
+                    + "10 分钟自动停，等待本机确认录屏）");
+            sendLiveNote("live_started",
+                    "等待设备上点“允许”共享屏幕…");
+            // System consent dialog via transparent activity.
+            // Child already knows about monitoring; denying is
+            // reported to the parent, nothing starts.
+            launchHdConsent(sessionId, requesterId);
+            broadcastUpdate();
+            return;
+        }
+        appendLog("📺 监控端开始看实时画面（静默模式，局域网，"
+                + "5 分钟自动停）");
+        sendLiveNote("live_started", "");
+        // Respect the shared screenshot rate limit (a patrol shot
+        // may have just been taken).
+        long sinceShot = System.currentTimeMillis() - lastScreenshotAt;
+        long firstDelay = Math.max(50L,
+                LiveStream.MIN_INTERVAL_MS - sinceShot);
+        handler.removeCallbacks(liveFrameRunnable);
+        handler.postDelayed(liveFrameRunnable, firstDelay);
+        broadcastUpdate();
+    }
+
+    /**
+     * Bring up the consent UI (v1.2.4). Direct activity start
+     * from a background service is silently blocked on many
+     * ROMs, and the full-screen-intent notification is not
+     * auto-granted on Android 14+ for this app category, so
+     * neither old path ever showed anything on the tablet.
+     * Primary path is now the accessibility overlay card (same
+     * window as 发提醒）: it is visibly on screen, and the
+     * child's tap is a user interaction that exempts the
+     * following consent-activity launch from background-launch
+     * rules. The full-screen notification is posted at the
+     * same time as backup (screen off / locked). Only when
+     * accessibility is off do we try the direct launch.
+     * Every stage is reported to the monitor as live_status.
+     */
+    private void launchHdConsent(final String sessionId,
+                                 final String requesterId) {
+        hdConsentStage = "已收到高清请求，正在弹出确认";
+        hdLaunchError = "";
+        hdPromptSessionId = sessionId;
+        sendLiveNote("live_status",
+                "设备已收到高清请求，正在弹出确认…");
+        boolean screenReady = screenOn() && !keyguardLocked();
+        boolean overlay = screenReady && GuardAccessibilityService
+                .requestHdConsentOverlay(sessionId, requesterId,
+                new GuardAccessibilityService.HdPromptCallback() {
+                    @Override public void onHdPrompt(
+                            final String sid, final String reason) {
+                        handler.post(new Runnable() {
+                            @Override public void run() {
+                                GuardService.this.onHdPrompt(
+                                        sid, requesterId, reason);
+                            }
+                        });
+                    }
+                });
+        if (!screenReady) {
+            // Card would be invisible; full-screen notification
+            // is the only path, and say so honestly.
+            hdConsentStage = "设备息屏/锁屏，已发全屏通知确认";
+            sendLiveNote("live_status",
+                    "设备息屏或锁屏，已发全屏通知，"
+                    + "点开通知后确认共享屏幕");
+            postHdConsentNotification(sessionId, requesterId);
+        } else if (!overlay) {
+            hdLaunchError = "无障碍未开启，悬浮确认卡不可用";
+            postHdConsentNotification(sessionId, requesterId);
+            startHdConsentActivity(sessionId, requesterId);
+        }
+        // Card up: no FSI notification, or it would launch the
+        // consent activity under the card and stack dialogs.
+        // One deadline owner for every path: nobody confirms
+        // within 75s, end the session with a plain reason
+        // instead of leaving the monitor spinning.
+        handler.removeCallbacks(hdConsentDeadline);
+        handler.postDelayed(hdConsentDeadline, 75000L);
+    }
+
+    private final Runnable hdConsentDeadline = new Runnable() {
+        @Override public void run() {
+            if (liveOutSessionId.length() == 0
+                    || !LiveStream.isHd(liveOutMode)
+                    || HdCaptureService.isRunning()) return;
+            hdConsentStage = "等了 75 秒没确认，已结束";
+            GuardAccessibilityService
+                    .dismissHdConsentOverlay("timeout");
+            stopLiveOut("设备没有确认录屏（等了 75 秒），"
+                    + "高清画面没有开始。可以改用静默模式");
+            appendLog("📺 录屏确认超时，高清实时画面未开始");
+            broadcastUpdate();
+        }
+    };
+
+    /** Overlay card events, main thread. */
+    private void onHdPrompt(String sessionId, String requesterId,
+                            String reason) {
+        if (!sessionId.equals(liveOutSessionId)
+                || !requesterId.equals(liveOutRequesterId)) return;
+        if ("shown".equals(reason)) {
+            hdConsentStage = "确认卡已弹出，等待点“知道了”";
+            sendLiveNote("live_status",
+                    "设备上已弹出确认，请点“知道了”");
+        } else if ("tapped".equals(reason)) {
+            // Consent activity was launched synchronously in
+            // the tap handler; here we only report + watchdog.
+            hdConsentStage = "已点“知道了”，正在打开系统确认";
+            sendLiveNote("live_status",
+                    "设备已点“知道了”，等待系统确认共享整个屏幕…");
+            extendHdDeadline();
+            final long tappedAt = System.currentTimeMillis();
+            handler.postDelayed(new Runnable() {
+                @Override public void run() {
+                    if (!sessionId.equals(liveOutSessionId)
+                            || HdCaptureService.isRunning()) return;
+                    boolean shown = sessionId.equals(
+                            HdConsentActivity.startedSessionId)
+                            && HdConsentActivity.startedAt
+                                    >= tappedAt - 1000L;
+                    if (!shown) {
+                        hdLaunchError = "系统拦住了录屏确认拉起";
+                        hdConsentStage = "拉起被拦，已重新弹出确认卡";
+                        sendLiveNote("live_status",
+                                "系统拦住了录屏确认，设备上已"
+                                + "重新弹出确认卡，请再点一次");
+                        launchHdConsent(sessionId, requesterId);
+                    }
+                }
+            }, 4000L);
+        } else if ("failed".equals(reason)) {
+            hdLaunchError = "悬浮确认卡显示失败";
+            hdConsentStage = "悬浮卡失败，改走通知/直接拉起";
+            sendLiveNote("live_status",
+                    "设备悬浮确认卡显示失败，正在换方式弹出…");
+            startHdConsentActivity(sessionId, requesterId);
+        } else if ("replaced".equals(reason)
+                || "timeout".equals(reason)) {
+            sendLiveNote("live_status",
+                    "设备确认卡被其他弹窗顶掉，稍后会重新弹出");
+            handler.postDelayed(new Runnable() {
+                @Override public void run() {
+                    if (!sessionId.equals(liveOutSessionId)
+                            || HdCaptureService.isRunning()
+                            || GuardAccessibilityService
+                                    .isHdPromptShowing()) return;
+                    if (sessionId.equals(
+                            HdConsentActivity.startedSessionId)) return;
+                    launchHdConsent(sessionId, requesterId);
+                }
+            }, "timeout".equals(reason) ? 1000L : 62000L);
+        }
+    }
+
+    /** Consent progress resets the wait budget (one clock). */
+    private void extendHdDeadline() {
+        handler.removeCallbacks(hdConsentDeadline);
+        handler.postDelayed(hdConsentDeadline, 60000L);
+    }
+
+    private void startHdConsentActivity(String sessionId,
+                                        String requesterId) {
+        try {
+            Intent i = new Intent(this, HdConsentActivity.class);
+            i.putExtra(HdConsentActivity.EXTRA_SESSION, sessionId);
+            i.putExtra(HdConsentActivity.EXTRA_REQUESTER, requesterId);
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(i);
+        } catch (Exception e) {
+            hdLaunchError = "拉起录屏确认失败："
+                    + e.getClass().getSimpleName();
+            hdConsentStage = "拉起录屏确认失败";
+            sendLiveNote("live_status",
+                    "设备拉起录屏确认失败（"
+                    + e.getClass().getSimpleName()
+                    + "），请看通知栏确认或改用静默模式");
+        }
+    }
+
+    /** HdConsentActivity actually came up (system dialog next). */
+    static boolean isHdSessionCurrent(String sessionId) {
+        GuardService s = instance;
+        return s != null && sessionId != null
+                && sessionId.equals(s.liveOutSessionId);
+    }
+
+    static void onHdConsentShown(String sessionId,
+                                 String requesterId) {
+        GuardService s = instance;
+        if (s == null) return;
+        s.handler.post(new Runnable() {
+            @Override public void run() {
+                GuardService svc = instance;
+                if (svc == null
+                        || !sessionId.equals(svc.liveOutSessionId)
+                        || !requesterId.equals(
+                                svc.liveOutRequesterId)) return;
+                svc.hdConsentStage = "系统录屏确认框已弹出";
+                svc.cancelHdConsentNotification();
+                GuardAccessibilityService
+                        .dismissHdConsentOverlay("dismissed");
+                svc.extendHdDeadline();
+                svc.sendLiveNote("live_status",
+                        "设备上已弹出系统录屏确认，请点“允许/开始”");
+            }
+        });
+    }
+
+    static void onHdConsentLaunchFailed(String sessionId,
+                                        String requesterId,
+                                        String reason) {
+        GuardService s = instance;
+        if (s == null) return;
+        s.handler.post(new Runnable() {
+            @Override public void run() {
+                GuardService svc = instance;
+                if (svc == null
+                        || !sessionId.equals(svc.liveOutSessionId)
+                        || !requesterId.equals(
+                                svc.liveOutRequesterId)) return;
+                svc.hdLaunchError = reason;
+                svc.hdConsentStage = "系统录屏确认拉起失败";
+                svc.sendLiveNote("live_status",
+                        "设备系统录屏确认拉起失败（" + reason
+                        + "），可以改用静默模式");
+            }
+        });
+    }
+
+    private static final int HD_CONSENT_NOTIF_ID = 9200;
+
+    /** Backup path; returns false (and records why) when the
+     *  notification cannot show. Never the only path anymore. */
+    private boolean postHdConsentNotification(String sessionId,
+                                              String requesterId) {
+        try {
+            NotificationManager nm = (NotificationManager)
+                    getSystemService(NOTIFICATION_SERVICE);
+            if (nm == null) {
+                hdLaunchError = "通知服务不可用";
+                return false;
+            }
+            if (Build.VERSION.SDK_INT >= 33
+                    && checkSelfPermission(
+                            android.Manifest.permission
+                                    .POST_NOTIFICATIONS)
+                            != android.content.pm.PackageManager
+                                    .PERMISSION_GRANTED) {
+                hdLaunchError = "通知权限未开启，全屏通知发不出";
+                return false;
+            }
+            if (Build.VERSION.SDK_INT >= 34
+                    && !nm.canUseFullScreenIntent()) {
+                // Notification still posts as heads-up; record
+                // why it may not take over the screen.
+                hdLaunchError = "全屏通知权限未开启"
+                        + "（权限页可打开），通知可能只横幅显示";
+            }
+            Intent open = new Intent(this, HdConsentActivity.class);
+            open.putExtra(HdConsentActivity.EXTRA_SESSION, sessionId);
+            open.putExtra(HdConsentActivity.EXTRA_REQUESTER,
+                    requesterId);
+            open.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                    | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+            PendingIntent pi = PendingIntent.getActivity(this, 9200,
+                    open, PendingIntent.FLAG_UPDATE_CURRENT
+                            | PendingIntent.FLAG_IMMUTABLE);
+            Notification.Builder b =
+                    new Notification.Builder(this, CH_ALERT)
+                            .setContentTitle("家长请求高清实时画面")
+                            .setContentText("点开后确认是否允许"
+                                    + "共享屏幕")
+                            .setSmallIcon(
+                                    android.R.drawable.ic_dialog_alert)
+                            .setContentIntent(pi)
+                            .setAutoCancel(true)
+                            .setCategory(Notification.CATEGORY_ALARM)
+                            .setPriority(Notification.PRIORITY_HIGH)
+                            .setTimeoutAfter(75000L)
+                            .setFullScreenIntent(pi, true);
+            nm.notify(HD_CONSENT_NOTIF_ID, b.build());
+            return true;
+        } catch (Exception e) {
+            hdLaunchError = "全屏通知发送失败："
+                    + e.getClass().getSimpleName();
+            return false;
+        }
+    }
+
+    private void cancelHdConsentNotification() {
+        try {
+            NotificationManager nm = (NotificationManager)
+                    getSystemService(NOTIFICATION_SERVICE);
+            if (nm != null) nm.cancel(HD_CONSENT_NOTIF_ID);
+        } catch (Exception ignored) {}
+    }
+
+    private void handleLiveStop(JSONObject cmd, String requesterId) {
+        String sessionId = cmd.optString("sessionId", "");
+        if (sessionId.length() == 0
+                || sessionId.equals(pendingLiveSessionId)) {
+            pendingLiveSessionId = "";
+            pendingLiveRequesterId = "";
+        }
+        if (liveOutSessionId.length() == 0) return;
+        if (sessionId.length() > 0
+                && !sessionId.equals(liveOutSessionId)) {
+            return;
+        }
+        if (requesterId != null && requesterId.length() > 0
+                && !requesterId.equals(liveOutRequesterId)) {
+            return;
+        }
+        stopLiveOut("");
+        appendLog("📺 实时画面已停止");
+        broadcastUpdate();
+    }
+
+    /** Stop the outgoing stream; note (if any) is sent to the
+     *  monitor as live_error/live_stopped before clearing. */
+    private void stopLiveOut(String note) {
+        if (liveOutSessionId.length() == 0) return;
+        lastLiveOutSessionId = liveOutSessionId;
+        handler.removeCallbacks(liveFrameRunnable);
+        if (note != null && note.length() > 0) {
+            sendLiveNote("live_error", note);
+        }
+        boolean wasHd = LiveStream.isHd(liveOutMode);
+        if (wasHd && note != null && (note.contains("取消")
+                || note.contains("没有确认")
+                || note.contains("没有开始共享"))) {
+            endedHdSessionId = liveOutSessionId;
+            endedHdAt = System.currentTimeMillis();
+        }
+        if (wasHd) {
+            cancelHdConsentNotification();
+            handler.removeCallbacks(hdConsentDeadline);
+            GuardAccessibilityService
+                    .dismissHdConsentOverlay("dismissed");
+            hdPromptSessionId = "";
+        }
+        liveOutSessionId = "";
+        liveOutRequesterId = "";
+        liveOutMode = LiveStream.MODE_SILENT;
+        liveOutStartedAt = 0;
+        liveOutSeq = 0;
+        liveOutFailures = 0;
+        if (wasHd) HdCaptureService.stop(this);
+    }
+
+    // ---------- HD live: capture service callbacks ----------
+
+    static void onHdConsentResult(String sessionId,
+                                  String requesterId,
+                                  boolean granted, boolean timeout) {
+        GuardService s = instance;
+        if (s == null) return;
+        if (!sessionId.equals(s.liveOutSessionId)
+                || !requesterId.equals(s.liveOutRequesterId)) {
+            // Stale consent activity from an older session:
+            // touch nothing of the current session.
+            if (granted) HdCaptureService.stop(s);
+            return;
+        }
+        s.cancelHdConsentNotification();
+        s.handler.removeCallbacks(s.hdConsentDeadline);
+        GuardAccessibilityService
+                .dismissHdConsentOverlay("dismissed");
+        s.hdConsentStage = granted ? "已允许，正在打开高清画面"
+                : timeout ? "确认超时" : "系统确认已取消";
+        if (granted) {
+            s.sendLiveNote("live_status",
+                    "设备已允许共享屏幕，正在打开高清画面…");
+            s.appendLog("📺 本机已允许共享屏幕（高清实时画面）");
+        } else if (timeout) {
+            if (HdCaptureService.isRunning()) return;
+            s.stopLiveOut("设备没有确认录屏（等了 1 分钟），"
+                    + "高清画面没有开始。可以改用静默模式");
+            s.appendLog("📺 录屏确认超时，高清实时画面未开始");
+        } else {
+            s.stopLiveOut("设备在系统确认里取消了共享整个屏幕，"
+                    + "高清画面没有开始。可以改用静默模式");
+            s.appendLog("📺 本机在系统确认里取消共享，高清实时画面未开始");
+        }
+        s.broadcastUpdate();
+    }
+
+    static void onHdCaptureStarted(String sessionId,
+                                   String requesterId) {
+        GuardService s = instance;
+        if (s == null) return;
+        if (!sessionId.equals(s.liveOutSessionId)
+                || !requesterId.equals(s.liveOutRequesterId)) {
+            HdCaptureService.stop(s);
+            return;
+        }
+        // Session clock for the 10-minute cap runs from capture
+        // start, not from the consent wait.
+        s.liveOutStartedAt = System.currentTimeMillis();
+        s.sendLiveNote("live_status", "高清画面已打开");
+        s.broadcastUpdate();
+    }
+
+    static void onHdCaptureFailed(String sessionId,
+                                  String requesterId, String note) {
+        GuardService s = instance;
+        if (s == null) return;
+        if (!sessionId.equals(s.liveOutSessionId)
+                || !requesterId.equals(s.liveOutRequesterId)) return;
+        s.stopLiveOut(note);
+        s.broadcastUpdate();
+    }
+
+    static void onHdStoppedByUser(String sessionId,
+                                  String requesterId) {
+        GuardService s = instance;
+        if (s == null) return;
+        if (s.liveOutSessionId.length() == 0) return;
+        if (sessionId != null && sessionId.length() > 0
+                && !sessionId.equals(s.liveOutSessionId)) return;
+        s.stopLiveOut("设备已停止共享屏幕，高清画面已结束");
+        s.appendLog("📺 本机停止共享屏幕，高清实时画面已结束");
+        s.broadcastUpdate();
+    }
+
+    static void onHdSessionTimeout(String sessionId,
+                                   String requesterId) {
+        GuardService s = instance;
+        if (s == null) return;
+        if (!sessionId.equals(s.liveOutSessionId)
+                || !requesterId.equals(s.liveOutRequesterId)) return;
+        s.stopLiveOut("已看满 10 分钟，高清实时画面自动停止，"
+                + "想继续看请重新点“实时画面”");
+        s.appendLog("📺 高清实时画面满 10 分钟自动停止");
+        s.broadcastUpdate();
+    }
+
+    /**
+     * One encoded HD access unit to the requesting monitor, LAN
+     * direct only, same AES-GCM channel as everything else.
+     * False = session over or link gone (capture should stop).
+     */
+    static boolean sendHdFrame(String sessionId, String requesterId,
+                               byte[] data, long ptsUs, int flags,
+                               int w, int h, boolean config) {
+        GuardService s = instance;
+        if (s == null) return false;
+        if (!sessionId.equals(s.liveOutSessionId)
+                || !requesterId.equals(s.liveOutRequesterId)) {
+            return false;
+        }
+        if (LiveStream.sessionExpired(LiveStream.MODE_HD,
+                s.liveOutStartedAt, System.currentTimeMillis())) {
+            onHdSessionTimeout(sessionId, requesterId);
+            return false;
+        }
+        try {
+            JSONObject obj = new JSONObject();
+            obj.put("type", "live_hd_frame");
+            obj.put("sessionId", sessionId);
+            obj.put("seq", ++s.liveOutSeq);
+            obj.put("deviceId", Config.deviceId(s));
+            obj.put("deviceName", Config.deviceName(s));
+            obj.put("targetDeviceId", requesterId);
+            obj.put("pts", ptsUs);
+            obj.put("flags", flags);
+            obj.put("w", w);
+            obj.put("h", h);
+            obj.put("config", config);
+            obj.put("data", Base64.encodeToString(data, Base64.NO_WRAP));
+            obj.put("ts", System.currentTimeMillis());
+            // Link momentarily down (socket replacement): drop
+            // this frame but keep capture running; returning
+            // false killed HD on the first flap frame and the
+            // session became a zombie (reviewer P1). Keyframe is
+            // requested on rebind.
+            s.sendLanDirect(requesterId, Config.stateTopic(s), obj);
+            return true;
+        } catch (Exception e) {
+            return true;
+        }
+    }
+
+    private void sendLiveNote(String type, String note) {
+        if (liveOutSessionId.length() == 0
+                || liveOutRequesterId.length() == 0) {
+            return;
+        }
+        try {
+            JSONObject obj = new JSONObject();
+            obj.put("type", type);
+            obj.put("sessionId", liveOutSessionId);
+            obj.put("deviceId", Config.deviceId(this));
+            obj.put("deviceName", Config.deviceName(this));
+            obj.put("targetDeviceId", liveOutRequesterId);
+            obj.put("note", note == null ? "" : note);
+            obj.put("ts", System.currentTimeMillis());
+            boolean lanOk = sendLanDirect(liveOutRequesterId,
+                    Config.stateTopic(this), obj);
+            if ("live_started".equals(type)
+                    && System.currentTimeMillis() - lastDualAckAt
+                            > 10000L) {
+                // Ack also via relay queue (throttled, droppable
+                // kind) so a replaced LAN socket cannot eat the
+                // one message the retry loop waits for. Frames
+                // remain LAN-only.
+                lastDualAckAt = System.currentTimeMillis();
+                publishEncrypted(Config.stateTopic(this),
+                        obj.toString(), "live_ack");
+            }
+            if (!lanOk && !"live_started".equals(type)) {
+                // Status/ack/error notes (never frames) may ride the
+                // relay so the monitor learns the concrete reason
+                // even when the LAN link is the thing that broke.
+                publishEncrypted(Config.stateTopic(this),
+                        obj.toString(), "ack");
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private void captureLiveFrame() {
+        final String sessionId = liveOutSessionId;
+        if (sessionId.length() == 0) return;
+        long now = System.currentTimeMillis();
+        if (LiveStream.sessionExpired(liveOutStartedAt, now)) {
+            stopLiveOut("已看满 5 分钟，实时画面自动停止，"
+                    + "想继续看请重新点“实时画面”");
+            appendLog("📺 实时画面满 5 分钟自动停止");
+            broadcastUpdate();
+            return;
+        }
+        LanPeer peer = lanPeers.get(liveOutRequesterId);
+        if (peer == null || !peer.connected) {
+            // Socket replacement grace (v1.2.2): wait for the new
+            // link to register; only a long stall ends the stream.
+            if (peer != null && peer.lastCloseAt > 0
+                    && !LanProtocol.liveStalled(peer.lastCloseAt, now)) {
+                handler.postDelayed(liveFrameRunnable, 1500L);
+                return;
+            }
+            stopLiveOut("");
+            appendLog("📺 局域网断开，实时画面已停止");
+            broadcastUpdate();
+            return;
+        }
+        if (Build.VERSION.SDK_INT < 30) {
+            stopLiveOut("设备系统版本太低，实时画面需要 Android 11 以上");
+            return;
+        }
+        final GuardAccessibilityService a11y =
+                GuardAccessibilityService.instance;
+        if (a11y == null) {
+            stopLiveOut("设备无障碍服务未开启，请在设备上开启"
+                    + "“学伴守护”无障碍后再试");
+            return;
+        }
+        if (!screenOn()) {
+            stopLiveOut("设备屏幕已熄灭，看不到实时画面");
+            return;
+        }
+        final long captureStart = now;
+        lastScreenshotAt = now;
+        try {
+            a11y.takeScreenshot(Display.DEFAULT_DISPLAY, shotExecutor,
+                    new android.accessibilityservice.AccessibilityService
+                            .TakeScreenshotCallback() {
+                        @Override
+                        public void onSuccess(android.accessibilityservice
+                                .AccessibilityService.ScreenshotResult result) {
+                            // shotExecutor thread.
+                            if (!sessionId.equals(liveOutSessionId)) {
+                                try {
+                                    result.getHardwareBuffer().close();
+                                } catch (Exception ignored) {}
+                                return;
+                            }
+                            boolean sent = false;
+                            try {
+                                sent = sendLiveFrame(sessionId, result);
+                            } catch (Exception ignored) {
+                                try {
+                                    result.getHardwareBuffer().close();
+                                } catch (Exception ignored2) {}
+                            }
+                            if (!sessionId.equals(liveOutSessionId)) return;
+                            if (sent) {
+                                liveOutFailures = 0;
+                                livePacer.onSuccess();
+                                long work = System.currentTimeMillis()
+                                        - captureStart;
+                                handler.postDelayed(liveFrameRunnable,
+                                        livePacer.delayAfter(work));
+                            } else {
+                                // LAN write failed: link is gone.
+                                stopLiveOut("");
+                                appendLog("📺 局域网断开，实时画面已停止");
+                                broadcastUpdate();
+                            }
+                        }
+
+                        @Override
+                        public void onFailure(int errorCode) {
+                            if (!sessionId.equals(liveOutSessionId)) return;
+                            if (errorCode == 3) {
+                                // INTERVAL_TIME_SHORT: system rate
+                                // limit; back off and retry.
+                                livePacer.onIntervalShort();
+                                handler.postDelayed(liveFrameRunnable,
+                                        livePacer.intervalMs());
+                                return;
+                            }
+                            if (errorCode == 6) {
+                                // SECURE_WINDOW: keep trying at a
+                                // slow pace (page may change), tell
+                                // the monitor why the picture froze.
+                                long t = System.currentTimeMillis();
+                                if (t - liveOutLastStatusAt > 5000L) {
+                                    liveOutLastStatusAt = t;
+                                    sendLiveNote("live_status",
+                                            "当前页面防截屏（如支付/密码页面），"
+                                                    + "暂时看不到画面");
+                                }
+                                handler.postDelayed(liveFrameRunnable,
+                                        1500L);
+                                return;
+                            }
+                            liveOutFailures++;
+                            if (liveOutFailures >= 5) {
+                                stopLiveOut(screenshotErrorReason(
+                                        errorCode));
+                                broadcastUpdate();
+                            } else {
+                                handler.postDelayed(liveFrameRunnable,
+                                        1000L);
+                            }
+                        }
+                    });
+        } catch (Exception e) {
+            stopLiveOut("实时画面启动失败，请在设备上重新开关一次"
+                    + "无障碍服务后再试");
+        }
+    }
+
+    /** Compress one frame and write it straight to the monitor's
+     *  LAN link. Background thread only. False = link gone. */
+    private boolean sendLiveFrame(String sessionId,
+            android.accessibilityservice.AccessibilityService
+                    .ScreenshotResult result) throws Exception {
+        HardwareBuffer buffer = result.getHardwareBuffer();
+        ColorSpace colorSpace = result.getColorSpace();
+        Bitmap bitmap = null;
+        Bitmap scaled = null;
+        try {
+            Bitmap hardware = Bitmap.wrapHardwareBuffer(buffer, colorSpace);
+            if (hardware == null) return true; // skip frame, keep going
+            bitmap = hardware.copy(Bitmap.Config.ARGB_8888, false);
+            hardware.recycle();
+            if (bitmap == null) return true;
+            int[] size = LiveStream.scaledSize(bitmap.getWidth(),
+                    bitmap.getHeight(), LiveStream.MAX_LONG_EDGE);
+            if (size[0] != bitmap.getWidth()
+                    || size[1] != bitmap.getHeight()) {
+                scaled = Bitmap.createScaledBitmap(bitmap, size[0],
+                        size[1], true);
+            } else {
+                scaled = bitmap;
+            }
+            byte[] jpeg = compressJpeg(scaled,
+                    LiveStream.MAX_FRAME_BYTES, new int[]{60, 45});
+            int guard = 0;
+            while (jpeg.length > LiveStream.MAX_FRAME_BYTES
+                    && guard++ < 3 && scaled.getWidth() > 480) {
+                int w = (int) (scaled.getWidth() * 0.75f);
+                int h = Math.max(1,
+                        scaled.getHeight() * w / scaled.getWidth());
+                Bitmap smaller = Bitmap.createScaledBitmap(scaled, w, h,
+                        true);
+                if (scaled != bitmap) scaled.recycle();
+                scaled = smaller;
+                jpeg = compressJpeg(scaled,
+                        LiveStream.MAX_FRAME_BYTES, new int[]{50, 40});
+            }
+            if (!sessionId.equals(liveOutSessionId)) return true;
+            JSONObject obj = new JSONObject();
+            obj.put("type", "live_frame");
+            obj.put("sessionId", sessionId);
+            obj.put("seq", ++liveOutSeq);
+            obj.put("deviceId", Config.deviceId(this));
+            obj.put("deviceName", Config.deviceName(this));
+            obj.put("targetDeviceId", liveOutRequesterId);
+            obj.put("w", scaled.getWidth());
+            obj.put("h", scaled.getHeight());
+            obj.put("data", Base64.encodeToString(jpeg, Base64.NO_WRAP));
+            obj.put("ts", System.currentTimeMillis());
+            return sendLanDirect(liveOutRequesterId,
+                    Config.stateTopic(this), obj);
+        } finally {
+            if (scaled != null && scaled != bitmap && !scaled.isRecycled()) {
+                scaled.recycle();
+            }
+            if (bitmap != null && !bitmap.isRecycled()) bitmap.recycle();
+            try { buffer.close(); } catch (Exception ignored) {}
+        }
     }
 
     /**
@@ -1604,6 +3456,8 @@ public class GuardService extends Service {
     @Override
     public void onDestroy() {
         destroyed = true;
+        stopLiveOut("");
+        clearLiveViewState();
         handler.removeCallbacks(pollRunnable);
         handler.removeCallbacks(forceReconnectRunnable);
         unregisterNetworkCallback();
@@ -2130,13 +3984,14 @@ public class GuardService extends Service {
         Outbound o = new Outbound(topic, stamped, kind, refId);
         o.msgId = msgId;
         o.keyOverride = keyOverride;
-        if (o.droppable()) {
-            // Coalesce: only the latest state matters. Drop queued stale
-            // state messages so a backed-up queue cannot delay alerts.
+        if ("state".equals(kind)) {
+            // Coalesce state only; live_ack copies must not be
+            // coalesced away nor block the writer awaiting ack.
             java.util.Iterator<Outbound> it = outQueue.iterator();
             while (it.hasNext()) {
                 Outbound q = it.next();
-                if (q.droppable() && q.topic.equals(topic)) it.remove();
+                if ("state".equals(q.kind)
+                        && q.topic.equals(topic)) it.remove();
             }
         }
         outQueue.offerLast(o);
@@ -2271,6 +4126,37 @@ public class GuardService extends Service {
                     }
                 }
             }
+            // Live frames: LAN only, never the MQTT relay. They skip
+            // the persisted nonce cache (a frame a second would churn
+            // prefs); session id + monotonic seq + freshness in
+            // handleLiveMessage are the replay/stale guard instead.
+            String msgType = obj.optString("type", "");
+            if ("live_hd_frame".equals(msgType)) {
+                // 30/s: skip persisted nonce/dedupe like live_frame;
+                // session+seq+freshness guard in handleLiveMessage.
+                if (viaLan && Config.isControl(this)) {
+                    handleLiveMessage(obj);
+                }
+                return;
+            }
+            if ("live_frame".equals(msgType)) {
+                if (viaLan && Config.isControl(this)) {
+                    handleLiveMessage(obj);
+                }
+                return;
+            }
+            if (msgType.startsWith("live_") && !viaLan
+                    && Config.isControl(this)) {
+                // v1.2.1: ack/status/error notes may arrive via relay
+                // (no image data); frames above remain LAN-only.
+                if ("live_started".equals(msgType)
+                        || "live_status".equals(msgType)
+                        || "live_error".equals(msgType)
+                        || "live_stopped".equals(msgType)) {
+                    handleStateMessage(obj);
+                }
+                return;
+            }
             // Exactly-once across LAN + MQTT dual delivery, plus a
             // persisted nonce cache so replays after process death
             // are still caught. Duplicates are not counted as attacks.
@@ -2388,8 +4274,14 @@ public class GuardService extends Service {
                 @Override public void onLinkPropertiesChanged(
                         Network network,
                         android.net.LinkProperties linkProperties) {
-                    // IP address changed on the same network: existing
-                    // sockets/beacon bindings may be stale.
+                    // v1.2.2: this fires for DNS/route tweaks too;
+                    // tearing down healthy LAN links for each one
+                    // churned live view. Only an actual LAN IP
+                    // change invalidates sockets/bindings.
+                    String ip = ownLanIp();
+                    if (ip.length() > 0
+                            && ip.equals(lastOwnLanIp)) return;
+                    lastOwnLanIp = ip;
                     scheduleForceReconnect();
                 }
             };
@@ -2401,6 +4293,7 @@ public class GuardService extends Service {
             // Starting in airplane mode: no onLost will ever fire, so
             // seed availability from the current state.
             networkAvailable = cm.getActiveNetwork() != null;
+            lastOwnLanIp = ownLanIp();
             cm.registerNetworkCallback(request, networkCallback);
         } catch (Exception ignored) {
             // Callback unavailable: ping/stale detection still recovers.
@@ -2544,6 +4437,7 @@ public class GuardService extends Service {
 
     private void startLan() {
         final int gen = ++lanGeneration;
+        restoreKnownPeers();
         // Multicast lock: some Xiaomi/Wi-Fi drivers drop broadcast
         // packets to sleeping apps without it.
         try {
@@ -2567,6 +4461,43 @@ public class GuardService extends Service {
         lanBeaconThread.start();
     }
 
+    /** Reload persisted peer addresses into the registry. */
+    private void restoreKnownPeers() {
+        try {
+            JSONObject known = knownPeersJson();
+            java.util.Iterator<String> keys = known.keys();
+            while (keys.hasNext()) {
+                String id = keys.next();
+                if (id.equals(Config.deviceId(this))) continue;
+                JSONObject e = known.optJSONObject(id);
+                if (e == null) continue;
+                LanPeer peer = peerFor(id);
+                if (peer.name.length() == 0) {
+                    peer.name = e.optString("name", "");
+                }
+                if (peer.role.length() == 0) {
+                    peer.role = e.optString("role", "");
+                }
+                if (peer.host.length() == 0) {
+                    peer.host = e.optString("host", "");
+                }
+                if (peer.port == 0) peer.port = e.optInt("port", 0);
+                JSONArray alts = e.optJSONArray("altHosts");
+                if (alts != null) {
+                    for (int i = 0; i < alts.length(); i++) {
+                        String a = alts.optString(i, "");
+                        if (LanProtocol.isPrivateIpv4(a)
+                                && !peer.altHosts.contains(a)) {
+                            peer.altHosts.add(a);
+                        }
+                    }
+                }
+                peer.firstSeen = Math.min(peer.firstSeen,
+                        System.currentTimeMillis() - 10000L);
+            }
+        } catch (Exception ignored) {}
+    }
+
     private void stopLan() {
         lanGeneration++;
         try { if (lanServer != null) lanServer.close(); } catch (Exception ignored) {}
@@ -2588,8 +4519,22 @@ public class GuardService extends Service {
     private void lanServerLoop(int gen) {
         ServerSocket server = null;
         try {
-            server = new ServerSocket(0);
-            server.setReuseAddress(true);
+            // Fixed port first (v1.2.1): peers' remembered and
+            // reverse-dial targets stay valid across LAN restarts.
+            Exception lastErr = null;
+            for (int port : LanProtocol.TCP_PORT_FALLBACKS) {
+                try {
+                    server = new ServerSocket();
+                    server.setReuseAddress(true);
+                    server.bind(new InetSocketAddress(port));
+                    break;
+                } catch (Exception e) {
+                    lastErr = e;
+                    try { server.close(); } catch (Exception ignored) {}
+                    server = null;
+                }
+            }
+            if (server == null) throw lastErr;
             lanServer = server;
             lanServerPort = server.getLocalPort();
             sendBeaconNow();
@@ -2621,7 +4566,49 @@ public class GuardService extends Service {
                 hello = LanProtocol.parseHello(cand, frame);
                 if (hello != null) { key = cand; break; }
             }
-            if (hello == null || hello.deviceId.equals(Config.deviceId(this))) {
+            if (hello == null) {
+                try {
+                    LanProtocol.writeFrame(out,
+                            LanProtocol.buildReject("auth"));
+                } catch (Exception ignored) {}
+                socket.close();
+                return;
+            }
+            if (hello.deviceId.equals(Config.deviceId(this))) {
+                try {
+                    LanProtocol.writeFrame(out,
+                            LanProtocol.buildReject("self"));
+                } catch (Exception ignored) {}
+                socket.close();
+                return;
+            }
+            LanPeer existing = peerFor(hello.deviceId);
+            boolean incomingPreferred = LanProtocol.isPreferredLink(
+                    false, Config.deviceId(this), hello.deviceId);
+            boolean existingPreferred = existing.connected
+                    && LanProtocol.isPreferredLink(
+                            existing.initiatedByMe,
+                            Config.deviceId(this), hello.deviceId);
+            if (existing.connected && existing.socket != null
+                    && existing.socket != socket
+                    && !LanProtocol.shouldReplaceLink(
+                            existingPreferred, incomingPreferred)
+                    && !LanProtocol.existingLinkStale(
+                            existing.connected, existing.lastRx,
+                            System.currentTimeMillis())) {
+                // Duplicate dial that would lose resolution.
+                // Reject WITH a reason frame (never hello:
+                // replying hello let the dialer install the
+                // socket, then our close EOF'd its reader as a
+                // flash-disconnect). v1.2.3: the reason lets the
+                // dialer's diagnostics say why. A stale existing
+                // link (nothing received recently) is replaced
+                // instead of rejecting fresh dials forever.
+                existing.dupRejected++;
+                try {
+                    LanProtocol.writeFrame(out,
+                            LanProtocol.buildReject("duplicate"));
+                } catch (Exception ignored) {}
                 socket.close();
                 return;
             }
@@ -2630,11 +4617,12 @@ public class GuardService extends Service {
                     Config.deviceName(this)));
             socket.setSoTimeout(0);
             LanPeer peer = peerFor(hello.deviceId);
-            peer.name = hello.name;
-            peer.role = hello.role;
-            peer.host = socket.getInetAddress().getHostAddress();
-            rememberKnownPeer(peer);
             if (registerLanLink(peer, socket, out, false)) {
+                peer.name = hello.name;
+                peer.role = hello.role;
+                peer.host = socket.getInetAddress()
+                        .getHostAddress();
+                rememberKnownPeer(peer);
                 lanReaderLoop(peer, socket, in, gen);
             }
         } catch (Exception ignored) {
@@ -2648,6 +4636,7 @@ public class GuardService extends Service {
             sock = new DatagramSocket(null);
             sock.setReuseAddress(true);
             sock.setBroadcast(true);
+            bindToWifi(sock);
             sock.bind(new InetSocketAddress(LanProtocol.BEACON_PORT));
             sock.setSoTimeout(1000);
             lanBeaconSocket = sock;
@@ -2658,6 +4647,7 @@ public class GuardService extends Service {
             try {
                 sock = new DatagramSocket();
                 sock.setBroadcast(true);
+                bindToWifi(sock);
                 lanBeaconSocket = sock;
             } catch (Exception ignored) {
                 return;
@@ -2697,8 +4687,13 @@ public class GuardService extends Service {
                 boolean roleChanged = !b.role.equals(peer.role);
                 peer.name = b.name;
                 peer.role = b.role;
-                peer.host = packet.getAddress().getHostAddress();
-                peer.port = b.port;
+                if (!peer.connected) {
+                    // While connected, the live socket is the
+                    // truth; a beacon must not flip host/port
+                    // (old-version peer ports differ) under it.
+                    peer.host = packet.getAddress().getHostAddress();
+                    peer.port = b.port;
+                }
                 peer.lastBeacon = System.currentTimeMillis();
                 rememberKnownPeer(peer);
                 if (roleChanged) broadcastUpdate();
@@ -2720,6 +4715,24 @@ public class GuardService extends Service {
             t.setDaemon(true);
             t.start();
         }
+    }
+
+    /** Three beacons 300ms apart (live start / diagnostic). */
+    private void sendBeaconBurst() {
+        long nowMs = System.currentTimeMillis();
+        if (nowMs - lastBeaconBurstAt < 3000L) return;
+        lastBeaconBurstAt = nowMs;
+        Thread t = new Thread(new Runnable() {
+            @Override public void run() {
+                for (int i = 0; i < 3; i++) {
+                    DatagramSocket sock = lanBeaconSocket;
+                    if (sock != null) sendBeacon(sock);
+                    sleepQuiet(300);
+                }
+            }
+        }, "lan-beacon-burst");
+        t.setDaemon(true);
+        t.start();
     }
 
     private void sendBeacon(DatagramSocket sock) {
@@ -2744,12 +4757,28 @@ public class GuardService extends Service {
                 while (ifs != null && ifs.hasMoreElements()) {
                     NetworkInterface ni = ifs.nextElement();
                     if (!ni.isUp() || ni.isLoopback()) continue;
+                    if (LanProtocol.interfaceRank(ni.getName()) < 0) {
+                        continue; // never broadcast into VPN/cellular
+                    }
                     for (InterfaceAddress ia : ni.getInterfaceAddresses()) {
                         InetAddress bc = ia.getBroadcast();
                         if (bc != null) targets.add(bc.getHostAddress());
                     }
                 }
             } catch (Exception ignored) {}
+            // Unicast copies to last known peer addresses:
+            // broadcast is the first thing AP isolation / VPN /
+            // some Xiaomi Wi-Fi drivers drop; unicast often works.
+            for (LanPeer peer : lanPeers.values()) {
+                if (LanProtocol.isPrivateIpv4(peer.host)) {
+                    targets.add(peer.host);
+                }
+                for (String alt : peer.altHosts) {
+                    if (LanProtocol.isPrivateIpv4(alt)) {
+                        targets.add(alt);
+                    }
+                }
+            }
             for (String target : targets) {
                 try {
                     sock.send(new DatagramPacket(data, data.length,
@@ -2766,16 +4795,25 @@ public class GuardService extends Service {
         long now = System.currentTimeMillis();
         for (LanPeer peer : lanPeers.values()) {
             if (peer.connected) {
+                if (peer.connectedSince > 0
+                        && now - peer.connectedSince > 10000
+                        && peer.consecutiveFailures > 0) {
+                    peer.consecutiveFailures = 0;
+                    peer.nextConnectAllowedAt = 0;
+                }
                 if (now - peer.lastRx > 15000) {
                     // Half-open (Wi-Fi drop / peer slept): close so the
                     // next beacon reconnects and routing falls back.
-                    closeLanPeer(peer, peer.socket);
+                    closeLanPeer(peer, peer.socket,
+                            "15 秒没收到任何数据");
                     broadcastUpdate();
                 } else if (now - peer.lastPingSent >= 5000) {
                     peer.lastPingSent = now;
                     writeLanFrame(peer, "ping|" + now);
                 }
-            } else if (now - peer.lastBeacon < 20000) {
+            } else if (now - peer.lastBeacon < 20000
+                    || (peer.host.length() > 0 && peer.port > 0
+                        && now - peer.lastConnectAttemptAt > 15000)) {
                 maybeConnectPeer(peer, lanGeneration);
             }
         }
@@ -2800,16 +4838,47 @@ public class GuardService extends Service {
     }
 
     private void maybeConnectPeer(final LanPeer peer, final int gen) {
+        maybeConnectPeer(peer, gen, false);
+    }
+
+    private void maybeConnectPeer(final LanPeer peer, final int gen,
+                                  boolean force) {
         if (destroyed || gen != lanGeneration) return;
         if (Config.TRANSPORT_INTERNET.equals(Config.transportMode(this))) return;
-        if (peer.connected || peer.connecting) return;
-        if (peer.host.length() == 0 || peer.port == 0) return;
-        boolean designated = Config.deviceId(this).compareTo(peer.id) < 0;
-        if (!designated
-                && System.currentTimeMillis() - peer.firstSeen < 8000) {
-            return; // give the designated initiator first chance
+        if (LanProtocol.linkHealthy(peer.connected, peer.lastRx,
+                System.currentTimeMillis())) return;
+        if (peer.connected) return;
+        if (System.currentTimeMillis() < peer.nextConnectAllowedAt) {
+            return; // backoff: peer keeps closing us, don't storm
         }
-        peer.connecting = true;
+        synchronized (peer) {
+            if (peer.connecting
+                    && System.currentTimeMillis()
+                            - peer.connectingSince < 12000L) return;
+            // A connecting flag older than any dial timeout is
+            // stuck (thread died); clear it, never dial again
+            // is worse. Claim atomically: beacon/maintenance/
+            // handler threads raced here and multi-dialled.
+            if (peer.connected) return;
+            peer.connecting = true;
+            peer.connectingSince = System.currentTimeMillis();
+        }
+        if (peer.host.length() == 0 && peer.altHosts.isEmpty()) {
+            peer.connecting = false;
+            return;
+        }
+        if (peer.port == 0) peer.port = LanProtocol.TCP_PORT;
+        boolean designated = LanProtocol.isDesignatedInitiator(
+                Config.deviceId(this), peer.id);
+        long waitSince = Math.max(peer.firstSeen, peer.lastCloseAt);
+        if (!designated
+                && System.currentTimeMillis() - waitSince < 8000) {
+            // Give the designated initiator first chance — even
+            // when forced (v1.2.2: force used to bypass this on
+            // both ends simultaneously, the churn source).
+            peer.connecting = false;
+            return;
+        }
         Thread t = new Thread(new Runnable() {
             @Override public void run() { connectLanPeer(peer, gen); }
         }, "lan-connect");
@@ -2818,40 +4887,102 @@ public class GuardService extends Service {
     }
 
     private void connectLanPeer(LanPeer peer, int gen) {
-        Socket socket = null;
-        try {
-            socket = new Socket();
-            socket.connect(new InetSocketAddress(peer.host, peer.port), 3000);
-            socket.setTcpNoDelay(true);
-            socket.setSoTimeout(5000);
-            InputStream in = new BufferedInputStream(socket.getInputStream());
-            OutputStream out = new BufferedOutputStream(socket.getOutputStream());
-            byte[] key = Config.commKey(this);
-            if (key == null) throw new Exception("no comm key");
-            LanProtocol.writeFrame(out, LanProtocol.buildHello(key,
-                    Config.deviceId(this), Config.role(this),
-                    Config.deviceName(this)));
-            String frame = LanProtocol.readFrame(in);
-            LanProtocol.Beacon hello = null;
-            for (byte[] cand : Config.commKeyCandidates(this)) {
-                hello = LanProtocol.parseHello(cand, frame);
-                if (hello != null) break;
-            }
-            if (hello == null || !hello.deviceId.equals(peer.id)) {
-                throw new Exception("hello mismatch");
-            }
-            peer.name = hello.name;
-            peer.role = hello.role;
-            rememberKnownPeer(peer);
-            socket.setSoTimeout(0);
+        peer.lastConnectAttemptAt = System.currentTimeMillis();
+        java.util.List<String> cands = new ArrayList<String>();
+        cands.add(peer.host);
+        cands.addAll(peer.altHosts);
+        cands = LanProtocol.cleanCandidates(cands);
+        if (cands.isEmpty()) {
             peer.connecting = false;
-            if (registerLanLink(peer, socket, out, true)) {
-                lanReaderLoop(peer, socket, in, gen);
-            }
-        } catch (Exception ignored) {
-            peer.connecting = false;
-            try { if (socket != null) socket.close(); } catch (Exception ignored2) {}
+            peer.lastConnectError = "没有可拨的局域网地址";
+            return;
         }
+        int port = peer.port > 0 ? peer.port : LanProtocol.TCP_PORT;
+        StringBuilder errors = new StringBuilder();
+        for (String host : cands) {
+            Socket socket = null;
+            try {
+                socket = new Socket();
+                bindToWifi(socket);
+                socket.connect(new InetSocketAddress(host, port), 2500);
+                socket.setTcpNoDelay(true);
+                socket.setSoTimeout(5000);
+                InputStream in = new BufferedInputStream(
+                        socket.getInputStream());
+                OutputStream out = new BufferedOutputStream(
+                        socket.getOutputStream());
+                byte[] key = Config.commKey(this);
+                if (key == null) throw new Exception("no comm key");
+                LanProtocol.writeFrame(out, LanProtocol.buildHello(key,
+                        Config.deviceId(this), Config.role(this),
+                        Config.deviceName(this)));
+                String frame = LanProtocol.readFrame(in);
+                String rejectCode = LanProtocol.parseReject(frame);
+                if (rejectCode != null) {
+                    peer.lastRejectReason =
+                            LanProtocol.rejectReasonText(rejectCode);
+                    peer.lastRejectAt = System.currentTimeMillis();
+                    throw new Exception(peer.lastRejectReason);
+                }
+                LanProtocol.Beacon hello = null;
+                for (byte[] cand : Config.commKeyCandidates(this)) {
+                    hello = LanProtocol.parseHello(cand, frame);
+                    if (hello != null) break;
+                }
+                if (hello == null || !hello.deviceId.equals(peer.id)) {
+                    throw new Exception("对方身份校验没通过");
+                }
+                socket.setSoTimeout(0);
+                peer.connecting = false;
+                if (registerLanLink(peer, socket, out, true)) {
+                    peer.name = hello.name;
+                    peer.role = hello.role;
+                    peer.host = host;
+                    peer.port = port;
+                    peer.lastConnectOkAt =
+                            System.currentTimeMillis();
+                    peer.lastConnectError = "";
+                    rememberKnownPeer(peer);
+                    lanReaderLoop(peer, socket, in, gen);
+                } else {
+                    // Existing link won symmetric resolution;
+                    // not an error, do not pollute diagnostics.
+                    peer.lastConnectError = "";
+                }
+                return;
+            } catch (Exception e) {
+                if (errors.length() > 0) errors.append("；");
+                errors.append(host).append(":").append(port)
+                        .append(" ")
+                        .append(e.getClass().getSimpleName())
+                        .append(e.getMessage() != null
+                                ? ": " + e.getMessage() : "");
+                try {
+                    if (socket != null) socket.close();
+                } catch (Exception ignored2) {}
+                if (peer.connected) {
+                    // Rejected duplicate (peer kept existing
+                    // link): success by another socket.
+                    peer.connecting = false;
+                    peer.lastConnectError = "";
+                    return;
+                }
+            }
+        }
+        peer.connecting = false;
+        peer.lastConnectError = errors.toString();
+        noteConnectFailure(peer);
+    }
+
+    /** Exponential backoff after a failed/immediately-closed
+     *  dial, so beacon+maintenance+live-retry cannot redial in a
+     *  tight loop and lag the whole app. */
+    private void noteConnectFailure(LanPeer peer) {
+        peer.consecutiveFailures++;
+        peer.nextConnectAllowedAt = System.currentTimeMillis()
+                + LanProtocol.backoffMs(peer.consecutiveFailures,
+                        peer.id.hashCode()
+                                + peer.consecutiveFailures * 7919L);
     }
 
     /**
@@ -2861,17 +4992,39 @@ public class GuardService extends Service {
      */
     private boolean registerLanLink(LanPeer peer, Socket socket,
                                     OutputStream out, boolean initiatedByMe) {
-        boolean preferred = initiatedByMe
-                == (Config.deviceId(this).compareTo(peer.id) < 0);
+        boolean preferred = LanProtocol.isPreferredLink(
+                initiatedByMe, Config.deviceId(this), peer.id);
         synchronized (peer) {
             if (peer.connected && peer.socket != null
                     && peer.socket != socket) {
-                boolean existingPreferred = peer.initiatedByMe
-                        == (Config.deviceId(this).compareTo(peer.id) < 0);
-                if (existingPreferred || !preferred) {
+                // v1.2.2 symmetric resolution: both ends keep the
+                // designated-initiator link, i.e. the same socket.
+                // (Keeping merely the healthy/first link let
+                // cross-dial ends keep different sockets and
+                // close each other's — reviewer P1.)
+                boolean existingPreferred = LanProtocol
+                        .isPreferredLink(peer.initiatedByMe,
+                                Config.deviceId(this), peer.id);
+                if (!LanProtocol.shouldReplaceLink(
+                        existingPreferred, preferred)
+                        && !LanProtocol.existingLinkStale(
+                                peer.connected, peer.lastRx,
+                                System.currentTimeMillis())) {
+                    // Stale existing link (reviewer P1): accept
+                    // side let this dial through and sent hello;
+                    // closing it here EOFs the dialer as a flap
+                    // and earns it backoff. Replace instead.
+                    peer.dupRejected++;
                     try { socket.close(); } catch (Exception ignored) {}
                     return false;
                 }
+                peer.linkReplacements++;
+                for (AckWaiter w : peer.ackWaiters.values()) {
+                    w.latch.countDown();
+                }
+                peer.ackWaiters.clear();
+                peer.lastCloseReason = "旧连接被新连接替换";
+                peer.lastCloseAt = System.currentTimeMillis();
                 try { peer.socket.close(); } catch (Exception ignored) {}
             }
             peer.socket = socket;
@@ -2880,6 +5033,7 @@ public class GuardService extends Service {
             peer.initiatedByMe = initiatedByMe;
             peer.connectedSince = System.currentTimeMillis();
             peer.lastRx = peer.connectedSince;
+            peer.lastRejectReason = "";
             peer.lastPingSent = 0;
         }
         long now = System.currentTimeMillis();
@@ -2898,6 +5052,66 @@ public class GuardService extends Service {
             publishState("state");
             flushTamper();
         }
+        // Reverse-connect live session signalled via relay: now
+        // that the LAN link exists, start frames over it.
+        if (pendingLiveSessionId.length() > 0
+                && peer.id.equals(pendingLiveRequesterId)
+                && System.currentTimeMillis() - pendingLiveAt < 60000L
+                && !Config.isControl(this)) {
+            final String sid = pendingLiveSessionId;
+            final String req = pendingLiveRequesterId;
+            final String pmode = pendingLiveMode;
+            pendingLiveSessionId = "";
+            pendingLiveRequesterId = "";
+            pendingLiveMode = LiveStream.MODE_SILENT;
+            handler.post(new Runnable() {
+                @Override public void run() {
+                    try {
+                        JSONObject c = new JSONObject();
+                        c.put("sessionId", sid);
+                        c.put("mode", pmode);
+                        handleLiveStart(c, true, req);
+                    } catch (Exception ignored) {}
+                }
+            });
+        }
+        // v1.2.2 session rebind: the live session is bound to the
+        // peer, not to one socket object. A replacement link
+        // resumes it at once instead of waiting for a retry tick
+        // or dying with the old socket.
+        if (peer.id.equals(liveDeviceId) && liveViewActive()) {
+            liveStage = "直连已恢复，正在续上实时画面";
+            handler.post(new Runnable() {
+                @Override public void run() {
+                    if (liveViewActive() && !liveStartedAck) {
+                        trySendLiveStart();
+                    }
+                    if (liveViewActive()
+                            && LiveStream.isHd(liveMode)) {
+                        requestHdKeyframe();
+                    }
+                    handler.removeCallbacks(liveStartRetryRunnable);
+                    handler.postDelayed(liveStartRetryRunnable, 1200L);
+                }
+            });
+        }
+        if (peer.id.equals(liveOutRequesterId)
+                && liveOutSessionId.length() > 0
+                && !Config.isControl(this)) {
+            handler.post(new Runnable() {
+                @Override public void run() {
+                    if (liveOutSessionId.length() == 0) return;
+                    sendLiveNote("live_started", "");
+                    if (LiveStream.isHd(liveOutMode)) {
+                        HdCaptureService.requestKeyframe();
+                    }
+                    if (!LiveStream.isHd(liveOutMode)) {
+                        handler.removeCallbacks(liveFrameRunnable);
+                        handler.postDelayed(liveFrameRunnable, 100L);
+                    }
+                }
+            });
+        }
         flushPendingRoleAlert();
         exchangeOpPinSync();
         exchangeCommModeSync();
@@ -2915,13 +5129,21 @@ public class GuardService extends Service {
                 peer.lastRx = System.currentTimeMillis();
                 String[] p = frame.split("\\|", 5);
                 if (p.length == 0) continue;
-                if ("ping".equals(p[0])) {
+                if ("reject".equals(p[0])) {
+                    String code = LanProtocol.parseReject(frame);
+                    if (code != null) {
+                        peer.lastRejectReason =
+                                LanProtocol.rejectReasonText(code);
+                        peer.lastRejectAt =
+                                System.currentTimeMillis();
+                    }
+                } else if ("ping".equals(p[0])) {
                     writeLanFrame(peer, "pong|" + System.currentTimeMillis());
                 } else if ("pong".equals(p[0])) {
                     // lastRx updated above
                 } else if ("ack".equals(p[0]) && p.length >= 2) {
-                    CountDownLatch latch = peer.ackWaiters.remove(p[1]);
-                    if (latch != null) latch.countDown();
+                    AckWaiter w = peer.ackWaiters.remove(p[1]);
+                    if (w != null) { w.acked = true; w.latch.countDown(); }
                 } else if ("msg".equals(p[0]) && p.length == 5) {
                     // msg|msgId|ackFlag|topic|payloadB64
                     if ("1".equals(p[2])) {
@@ -2933,27 +5155,92 @@ public class GuardService extends Service {
         } catch (Exception ignored) {
             // Link dropped; maintenance/beacon will reconnect.
         } finally {
-            closeLanPeer(peer, socket);
+            closeLanPeer(peer, socket, "对方关闭了连接");
             broadcastUpdate();
         }
     }
 
-    private boolean writeLanFrame(LanPeer peer, String frame) {
-        OutputStream out = peer.out;
-        if (out == null || !peer.connected) return false;
-        synchronized (peer.writeLock) {
-            try {
-                LanProtocol.writeFrame(out, frame);
-                return true;
-            } catch (Exception e) {
-                return false;
+    /** Enqueue only — never writes on the caller's thread
+     *  (v1.2.3 NetworkOnMainThreadException root cause). True =
+     *  queued on a connected peer; actual write failure is
+     *  handled on the writer thread. Queue full = drop this
+     *  frame, do NOT kill the link. */
+    private boolean writeLanFrame(final LanPeer peer,
+                                  final String frame) {
+        if (!peer.connected || peer.out == null) return false;
+        ensureLanWriter();
+        boolean control = frame.startsWith("ping|")
+                || frame.startsWith("pong|")
+                || frame.startsWith("ack|");
+        if (!control && lanWriteQueue.size() > 48) {
+            return false; // drop stale bulk frame, keep control path
+        }
+        Runnable task = new Runnable() {
+            @Override public void run() {
+                synchronized (peer.writeLock) {
+                    OutputStream out = peer.out;
+                    Socket sock = peer.socket;
+                    if (out == null || !peer.connected) return;
+                    try {
+                        LanProtocol.writeFrame(out, frame);
+                    } catch (Exception e) {
+                        closeLanPeer(peer, sock, "写入失败："
+                                + e.getClass().getSimpleName());
+                        broadcastUpdate();
+                        kickLanReconnect(peer.id);
+                    }
+                }
             }
+        };
+        return control ? lanWriteQueue.offerFirst(task)
+                : lanWriteQueue.offer(task);
+    }
+
+    private void ensureLanWriter() {
+        Thread t = lanWriterThread;
+        if (t != null && t.isAlive()) return;
+        synchronized (lanWriteQueue) {
+            t = lanWriterThread;
+            if (t != null && t.isAlive()) return;
+            t = new Thread(new Runnable() {
+                @Override public void run() {
+                    while (!destroyed) {
+                        try {
+                            Runnable r = lanWriteQueue.take();
+                            r.run();
+                        } catch (InterruptedException e) {
+                            return;
+                        } catch (Exception ignored) {}
+                    }
+                }
+            }, "lan-writer");
+            t.setDaemon(true);
+            lanWriterThread = t;
+            t.start();
         }
     }
 
     private void closeLanPeer(LanPeer peer, Socket onlyIf) {
+        closeLanPeer(peer, onlyIf, "连接断开");
+    }
+
+    private void closeLanPeer(LanPeer peer, Socket onlyIf,
+                              String reason) {
         synchronized (peer) {
             if (onlyIf != null && peer.socket != onlyIf) return;
+            if (!peer.connected && peer.socket == null) return;
+            peer.linkCloses++;
+            peer.lastCloseReason = reason;
+            peer.lastCloseAt = System.currentTimeMillis();
+            if (peer.connectedSince > 0
+                    && peer.lastCloseAt - peer.connectedSince < 3000L
+                    && reason != null
+                    && (reason.startsWith("对方关闭")
+                            || reason.startsWith("写入失败"))) {
+                // Peer closes us immediately, repeatedly: back
+                // off instead of redialling on every beacon.
+                noteConnectFailure(peer);
+            }
             peer.connected = false;
             Socket s = peer.socket;
             peer.socket = null;
@@ -2961,10 +5248,58 @@ public class GuardService extends Service {
             peer.connectedSince = 0;
             try { if (s != null) s.close(); } catch (Exception ignored) {}
         }
-        for (CountDownLatch latch : peer.ackWaiters.values()) {
-            latch.countDown();
+        for (AckWaiter w : peer.ackWaiters.values()) {
+            w.latch.countDown(); // wake only, NOT acked
         }
         peer.ackWaiters.clear();
+        // Live stream rides this link: link loss stops it on both
+        // ends (controlled: stop capturing; monitor: show the cut).
+        if (peer.id.equals(liveOutRequesterId)
+                && liveOutSessionId.length() > 0) {
+            // v1.2.2: keep the session across a socket
+            // replacement; registerLanLink re-acks and resumes
+            // frames on the new link. captureLiveFrame gives up
+            // only after a real stall. HD capture keeps running
+            // meanwhile (consent already granted).
+            appendLog("📺 局域网连接更换，实时画面等待续上");
+            handler.removeCallbacks(liveFrameRunnable);
+            if (!LiveStream.isHd(liveOutMode)) {
+                handler.postDelayed(liveFrameRunnable, 2000L);
+            }
+        }
+        if (peer.id.equals(liveDeviceId) && liveViewActive()) {
+            if (false) {
+                // (v1.2.2: HD session also survives a socket
+                // replacement; capture keeps running on the
+                // controlled end and frames resume on the new
+                // link. A real stall ends it via retry budget.)
+            } else {
+                // v1.2.1 root cause: ANY link flap while connecting
+                // (write failure, ack timeout, network callback,
+                // maintenance) used to kill the session here with a
+                // generic 已断开, so the re-formed link seconds later
+                // could never revive it — diagnostics then showed
+                // 已直连 while live view had already given up.
+                // Keep the session, reset ack state, and let the
+                // retry loop re-establish + resend live_start.
+                boolean wasAcked = liveStartedAck;
+                liveStartedAck = false;
+                liveFirstUnackedAt = 0;
+                liveStartSentAt = 0;
+                if (liveFirstFrameAt > 0) {
+                    liveResumeFrameBase = liveFrameCount;
+                }
+                liveStage = wasAcked
+                        ? "直连闪断（设备已确认过），正在重新连接"
+                        : "直连闪断，正在重新连接";
+                liveStatusNote = "局域网直连闪断，正在重新连接…";
+                handler.removeCallbacks(liveStartRetryRunnable);
+                handler.postDelayed(liveStartRetryRunnable, 800L);
+                kickLanReconnect(peer.id);
+                sendLiveConnectSignal();
+            }
+            broadcastUpdate();
+        }
     }
 
     // ----- routing helpers (writer thread) -----
@@ -3064,12 +5399,26 @@ public class GuardService extends Service {
             if (e != null
                     && peer.name.equals(e.optString("name", ""))
                     && peer.role.equals(e.optString("role", ""))
+                    && peer.host.equals(e.optString("host", ""))
+                    && peer.port == e.optInt("port", 0)
+                    && peer.altHosts.size()
+                            == (e.optJSONArray("altHosts") == null
+                                    ? 0 : e.optJSONArray("altHosts")
+                                            .length())
                     && now - e.optLong("lastSeen", 0) < 60000) {
                 return; // avoid prefs churn on every 3s beacon
             }
             if (e == null) e = new JSONObject();
             e.put("name", peer.name);
             e.put("role", peer.role);
+            // v1.1.1: persist last known LAN address so live start
+            // can direct-connect / unicast-beacon even when UDP
+            // broadcast discovery is blocked (Xiaomi/AP/VPN).
+            if (peer.host.length() > 0) e.put("host", peer.host);
+            if (peer.port > 0) e.put("port", peer.port);
+            JSONArray alts = new JSONArray();
+            for (String a : peer.altHosts) alts.put(a);
+            e.put("altHosts", alts);
             e.put("lastSeen", now);
             known.put(peer.id, e);
             Config.prefs(this).edit()
@@ -3088,16 +5437,20 @@ public class GuardService extends Service {
         String frame = "msg|" + o.msgId + "|" + (needAck ? "1" : "0")
                 + "|" + o.topic + "|" + encrypted;
         List<LanPeer> waiting = new ArrayList<LanPeer>();
-        List<CountDownLatch> latches = new ArrayList<CountDownLatch>();
+        List<AckWaiter> latches = new ArrayList<AckWaiter>();
+        List<Long> sentAts = new ArrayList<Long>();
         for (LanPeer peer : recipients) {
-            CountDownLatch latch = null;
+            AckWaiter latch = null;
             if (needAck) {
-                latch = new CountDownLatch(1);
+                latch = new AckWaiter();
                 peer.ackWaiters.put(o.msgId, latch);
             }
             if (!writeLanFrame(peer, frame)) {
+                // Enqueue failure (queue full / just disconnected)
+                // is not proof the link is dead; the writer thread
+                // closes on real write failure. Closing here
+                // manufactured disconnects.
                 if (latch != null) peer.ackWaiters.remove(o.msgId);
-                closeLanPeer(peer, peer.socket);
                 // Clean up waiters registered on earlier peers.
                 for (int i = 0; i < waiting.size(); i++) {
                     waiting.get(i).ackWaiters.remove(o.msgId);
@@ -3107,6 +5460,7 @@ public class GuardService extends Service {
             if (latch != null) {
                 waiting.add(peer);
                 latches.add(latch);
+                sentAts.add(System.currentTimeMillis());
             }
         }
         if (!needAck) return true;
@@ -3116,16 +5470,27 @@ public class GuardService extends Service {
             long remain = deadline - System.currentTimeMillis();
             boolean acked = false;
             try {
-                acked = remain > 0 && latches.get(i).await(
-                        remain, TimeUnit.MILLISECONDS);
+                if (remain > 0) {
+                    latches.get(i).latch.await(
+                            remain, TimeUnit.MILLISECONDS);
+                }
+                acked = latches.get(i).acked;
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
             }
             waiting.get(i).ackWaiters.remove(o.msgId);
             if (!acked) {
-                // Half-open or peer busy: drop the link so routing
-                // falls back cleanly; dedupe covers late delivery.
-                closeLanPeer(waiting.get(i), waiting.get(i).socket);
+                // v1.2.2: only a true stall (no data since send)
+                // proves half-open. Data still arriving = peer
+                // alive, ack merely lost/busy; closing the link
+                // manufactured flash-disconnects. Fall back to
+                // relay for this message, keep the link.
+                LanPeer wp = waiting.get(i);
+                if (LanProtocol.shouldCloseOnAckTimeout(wp.lastRx,
+                        sentAts.get(i), System.currentTimeMillis())) {
+                    closeLanPeer(wp, wp.socket,
+                            "消息确认超时且无数据（假连接）");
+                }
                 for (int j = i + 1; j < waiting.size(); j++) {
                     waiting.get(j).ackWaiters.remove(o.msgId);
                 }
@@ -3139,6 +5504,48 @@ public class GuardService extends Service {
 
     private void handleStateMessage(JSONObject obj) {
         String type = obj.optString("type", "state");
+        // Learn the reporter's LAN address from any report (even
+        // one that arrived via relay) so direct connect / unicast
+        // beacon have a target when broadcast discovery fails.
+        try {
+            String fid = obj.optString("deviceId", "");
+            java.util.List<String> cands = new ArrayList<String>();
+            JSONArray arr = obj.optJSONArray("lanIps");
+            if (arr != null) {
+                for (int i = 0; i < arr.length(); i++) {
+                    cands.add(arr.optString(i, ""));
+                }
+            }
+            cands.add(obj.optString("lanIp", ""));
+            cands = LanProtocol.cleanCandidates(cands);
+            int lport = obj.optInt("lanPort", 0);
+            if (fid.length() > 0 && !cands.isEmpty() && lport > 0
+                    && !fid.equals(Config.deviceId(this))) {
+                LanPeer peer = peerFor(fid);
+                boolean changed = !cands.get(0).equals(peer.host)
+                        || lport != peer.port;
+                if (!peer.connected) {
+                    peer.host = cands.get(0);
+                    peer.port = lport;
+                }
+                for (String c : cands) {
+                    if (!c.equals(peer.host)
+                            && !peer.altHosts.contains(c)) {
+                        peer.altHosts.add(c);
+                    }
+                }
+                if (peer.name.length() == 0) {
+                    peer.name = obj.optString("deviceName", "");
+                }
+                peer.role = Config.ROLE_CONTROLLED;
+                rememberKnownPeer(peer);
+                if (changed && !peer.connected) {
+                    peer.firstSeen = Math.min(peer.firstSeen,
+                            System.currentTimeMillis() - 10000L);
+                    maybeConnectPeer(peer, lanGeneration);
+                }
+            }
+        } catch (Exception ignored) {}
         // Never register ourselves: after switching this device to
         // 监控端 it subscribes to the state topic and can receive its own
         // role_changed alert (or a state it published just before).
@@ -3168,6 +5575,10 @@ public class GuardService extends Service {
         }
         if ("screenshot_started".equals(type)) {
             handleScreenshotStarted(obj);
+            return;
+        }
+        if (type.startsWith("live_")) {
+            handleLiveMessage(obj);
             return;
         }
         if ("app_list_chunk".equals(type)) {
@@ -4162,44 +6573,95 @@ public class GuardService extends Service {
      * while it is the foreground app during setup) would bounce every
      * settings visit to HOME and look like an infinite-minimize loop.
      */
+    /**
+     * System-essential packages: always allowed, in every mode.
+     * Whitelist mode must never bounce these HOME and the parent
+     * never has to select them: launcher/desktop (returning home),
+     * SystemUI (volume panel, notifications, quick settings),
+     * input methods, Settings (dangerous sub-pages are bounced
+     * separately by the accessibility service outside maintenance
+     * mode), permission controller, phone/dialer/emergency,
+     * package installer, system file picker, and our own app.
+     * They also can never be blacklisted or remotely closed.
+     */
     boolean isProtectedPackage(String pkg) {
         if (pkg == null || pkg.length() == 0) return true;
         if (pkg.equals(getPackageName())) return true;
-        if ("com.android.settings".equals(pkg)
-                || "com.android.systemui".equals(pkg)
-                || "com.miui.securitycenter".equals(pkg)
-                || "com.miui.packageinstaller".equals(pkg)
-                || "com.android.packageinstaller".equals(pkg)
-                || "com.google.android.packageinstaller".equals(pkg)
-                || "com.miui.home".equals(pkg)
-                || "com.android.permissioncontroller".equals(pkg)
-                || "com.google.android.permissioncontroller".equals(pkg)
-                || "com.android.phone".equals(pkg)
-                || "com.android.server.telecom".equals(pkg)
-                || "com.android.incallui".equals(pkg)
-                || pkg.startsWith("com.android.inputmethod")
-                || pkg.contains(".ime.")
-                || pkg.endsWith(".ime")
-                || pkg.contains("launcher")) {
-            return true;
-        }
+        if (isKnownEssentialPackage(pkg)) return true;
         try {
+            // Any installed launcher, not just the current default.
             Intent home = new Intent(Intent.ACTION_MAIN);
             home.addCategory(Intent.CATEGORY_HOME);
-            ResolveInfo ri = getPackageManager()
-                    .resolveActivity(home, PackageManager.MATCH_DEFAULT_ONLY);
-            if (ri != null && ri.activityInfo != null
-                    && pkg.equals(ri.activityInfo.packageName)) {
-                return true;
+            for (ResolveInfo ri : getPackageManager()
+                    .queryIntentActivities(home, 0)) {
+                if (ri.activityInfo != null
+                        && pkg.equals(ri.activityInfo.packageName)) {
+                    return true;
+                }
             }
         } catch (Exception ignored) {}
         try {
+            // Every enabled input method, whatever its package name.
+            android.view.inputmethod.InputMethodManager imm =
+                    (android.view.inputmethod.InputMethodManager)
+                    getSystemService(INPUT_METHOD_SERVICE);
+            if (imm != null) {
+                for (android.view.inputmethod.InputMethodInfo info
+                        : imm.getEnabledInputMethodList()) {
+                    if (pkg.equals(info.getPackageName())) return true;
+                }
+            }
             String ime = android.provider.Settings.Secure.getString(
                     getContentResolver(),
                     android.provider.Settings.Secure.DEFAULT_INPUT_METHOD);
             if (ime != null && ime.startsWith(pkg + "/")) return true;
         } catch (Exception ignored) {}
+        try {
+            // The device's dialer (emergency calls must always work).
+            Intent dial = new Intent(Intent.ACTION_DIAL);
+            ResolveInfo ri = getPackageManager()
+                    .resolveActivity(dial, PackageManager.MATCH_DEFAULT_ONLY);
+            if (ri != null && ri.activityInfo != null
+                    && pkg.equals(ri.activityInfo.packageName)) {
+                return true;
+            }
+        } catch (Exception ignored) {}
         return false;
+    }
+
+    /** Name-based essential check (mirror in MainActivity). */
+    static boolean isKnownEssentialPackage(String pkg) {
+        if (pkg == null || pkg.length() == 0) return true;
+        return "com.familyguard.app".equals(pkg)
+                || "com.android.settings".equals(pkg)
+                || "com.android.settings.intelligence".equals(pkg)
+                || pkg.contains("systemui")
+                || "com.miui.securitycenter".equals(pkg)
+                || "com.miui.permcenter".equals(pkg)
+                || pkg.contains("packageinstaller")
+                || "com.miui.home".equals(pkg)
+                || pkg.contains("permissioncontroller")
+                || "com.android.phone".equals(pkg)
+                || "com.android.server.telecom".equals(pkg)
+                || pkg.contains("incallui")
+                || pkg.contains("dialer")
+                || "com.android.contacts".equals(pkg)
+                || "com.google.android.contacts".equals(pkg)
+                || pkg.contains(".emergency")
+                || "com.android.documentsui".equals(pkg)
+                || "com.google.android.documentsui".equals(pkg)
+                || "com.google.android.gms".equals(pkg)
+                || pkg.contains("inputmethod")
+                || pkg.contains(".ime.")
+                || pkg.endsWith(".ime")
+                || pkg.contains("keyboard")
+                || pkg.contains("honeyboard")
+                || pkg.contains("swiftkey")
+                || pkg.startsWith("com.sohu.inputmethod")
+                || pkg.startsWith("com.baidu.input")
+                || pkg.contains("launcher")
+                || pkg.endsWith(".home")
+                || pkg.contains("quickstep");
     }
 
     /** Drop any protected packages that somehow got into the blacklist. */
@@ -4793,6 +7255,11 @@ public class GuardService extends Service {
             obj.put("commModeVersion", Config.commModeVersion(this));
             obj.put("commModeOrigin", Config.commModeOrigin(this));
             obj.put("commMode", Config.transportMode(this));
+            obj.put("lanIp", ownLanIp());
+            JSONArray lanIps = new JSONArray();
+            for (String ip : ownLanIps()) lanIps.put(ip);
+            obj.put("lanIps", lanIps);
+            obj.put("lanPort", lanServerPort);
             JSONObject myRules = Rules.get(this, Config.deviceId(this));
             obj.put("rulesVersion", myRules.optLong("version", 0));
             obj.put("studyOn", myRules.optBoolean("studyOn", false));
@@ -5629,6 +8096,19 @@ public class GuardService extends Service {
                             viaLan, requester);
                 } else if ("screenshot_resend".equals(action)) {
                     handleScreenshotResend(cmd, viaLan);
+                } else if ("live_start".equals(action)
+                        || "live_connect_request".equals(action)) {
+                    String requester = cmd.optString("_from", fromPeerId);
+                    handleLiveStart(cmd, viaLan, requester);
+                } else if ("live_stop".equals(action)) {
+                    String requester = cmd.optString("_from", fromPeerId);
+                    handleLiveStop(cmd, requester);
+                } else if ("live_hd_keyframe".equals(action)) {
+                    if (viaLan
+                            && cmd.optString("sessionId", "")
+                                    .equals(liveOutSessionId)) {
+                        HdCaptureService.requestKeyframe();
+                    }
                 } else if ("show_message".equals(action)) {
                     handleShowMessage(cmd, fromPeerId);
                 } else if ("rest_start".equals(action)) {
@@ -6091,10 +8571,45 @@ public class GuardService extends Service {
         lastShotResult = "已收到命令，正在截取…";
         publishScreenshotStarted(requestId, lanProfile, requesterId, 0);
         broadcastUpdate();
-        if (now - lastScreenshotAt < 3000) {
-            publishScreenshotFailed(requestId, "截图太频繁，请等几秒再试");
+        // v1.1.0: patrol pre-empts live view. Live frames update
+        // lastScreenshotAt every ~1s, so the old shared 3s gate
+        // refused every patrol shot while/after streaming
+        // ("截图太频繁"). Stop the stream, gate only on patrol's
+        // own timestamp, and wait out the system interval instead
+        // of failing.
+        if (liveOutSessionId.length() > 0) {
+            stopLiveOut("监控端改看截图巡查，实时画面已停止");
+            appendLog("📺 截图巡查优先，实时画面已停止");
+        }
+        if (now - lastPatrolAt < 3000) {
+            publishScreenshotFailed(requestId,
+                    "截图巡查太频繁：刚截过一张，请等几秒再点");
             return;
         }
+        long waitMs = LiveStream.MIN_INTERVAL_MS
+                - (now - lastScreenshotAt);
+        if (waitMs > 50) {
+            final String rid = requestId;
+            final boolean lp = lanProfile;
+            final String rq = requesterId;
+            handler.postDelayed(new Runnable() {
+                @Override public void run() {
+                    if (rid.equals(shotInProgressRequestId)) {
+                        capturePatrol(rid, lp, rq);
+                    }
+                }
+            }, waitMs);
+            return;
+        }
+        capturePatrol(requestId, lanProfile, requesterId);
+    }
+
+    /** Actual patrol capture (after interval wait). */
+    private void capturePatrol(final String requestId,
+                               final boolean lanProfile,
+                               final String requesterId) {
+        long now = System.currentTimeMillis();
+        lastPatrolAt = now;
         lastScreenshotAt = now;
         if (Build.VERSION.SDK_INT < 30) {
             publishScreenshotFailed(requestId,
@@ -6131,6 +8646,23 @@ public class GuardService extends Service {
 
                         @Override
                         public void onFailure(int errorCode) {
+                            if (errorCode == 3
+                                    && requestId.equals(
+                                            shotInProgressRequestId)) {
+                                // System interval limit (e.g. a live
+                                // frame just landed): wait and retry
+                                // once instead of failing the patrol.
+                                handler.postDelayed(new Runnable() {
+                                    @Override public void run() {
+                                        if (requestId.equals(
+                                                shotInProgressRequestId)) {
+                                            capturePatrol(requestId,
+                                                    lanProfile, requesterId);
+                                        }
+                                    }
+                                }, LiveStream.MIN_INTERVAL_MS);
+                                return;
+                            }
                             publishScreenshotFailed(requestId,
                                     screenshotErrorReason(errorCode));
                         }
@@ -6148,7 +8680,7 @@ public class GuardService extends Service {
             case 6: // SECURE_WINDOW
                 return "当前页面防截屏（如支付/密码页面），截不到画面";
             case 3: // INTERVAL_TIME_SHORT
-                return "截图太频繁，系统限流，请稍后再试";
+                return "系统截图限流：刚截过图，请等几秒再点截图巡查";
             case 2: // NO_ACCESSIBILITY_ACCESS
                 return "无障碍没有截图权限，请在设备上重新开关一次“学伴守护”无障碍服务";
             case 4: // INVALID_DISPLAY
@@ -6936,6 +9468,12 @@ public class GuardService extends Service {
         if (!regular) return;
         java.util.Set<String> whitelist =
                 Rules.stringSet(rules.optJSONArray("whitelist"));
+        // System-essential components are always allowed and never
+        // count as whitelist selections (old lists may contain them).
+        java.util.Iterator<String> wit = whitelist.iterator();
+        while (wit.hasNext()) {
+            if (isProtectedPackage(wit.next())) wit.remove();
+        }
 
         // 使用时段
         if (rules.optBoolean("windowOn", false)

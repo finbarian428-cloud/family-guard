@@ -224,6 +224,7 @@ public class GuardAccessibilityService extends AccessibilityService {
         // A newer warning replaces the one on screen; the old one is
         // reported as replaced (not confirmed) to the control end.
         if (overlayView != null) dismissOverlay("replaced");
+        if (hdOverlayView != null) dismissHdOverlay("replaced");
         WindowManager wm = (WindowManager) getSystemService(WINDOW_SERVICE);
         if (wm == null) return false;
 
@@ -333,6 +334,187 @@ public class GuardAccessibilityService extends AccessibilityService {
         }
         if (cb != null && requestId.length() > 0) {
             try { cb.onMessageDone(requestId, reason); }
+            catch (Exception ignored) {}
+        }
+    }
+
+    // ---------- HD consent prompt overlay (v1.2.4) ----------
+    // Background activity launch is silently blocked on many
+    // ROMs and the full-screen-intent notification is not
+    // auto-granted on Android 14+, so the system screen-capture
+    // dialog never appeared. This card is the reliable visible
+    // prompt (same window type as 发提醒）: the child's tap is a
+    // real user interaction, and launching the consent activity
+    // right after it is exempt from background-launch rules.
+
+    interface HdPromptCallback {
+        /** reason: shown / tapped / timeout / failed */
+        void onHdPrompt(String sessionId, String reason);
+    }
+
+    private View hdOverlayView;
+    private String hdOverlaySessionId = "";
+    private HdPromptCallback hdOverlayCallback;
+    private final Runnable hdOverlayTimeout = new Runnable() {
+        @Override public void run() { dismissHdOverlay("timeout"); }
+    };
+
+    static boolean isHdPromptShowing() {
+        GuardAccessibilityService s = instance;
+        return s != null && s.hdOverlayView != null;
+    }
+
+    /** False only when accessibility is not connected; the card
+     *  itself is posted to the main thread and reports shown /
+     *  failed through the callback. */
+    static boolean requestHdConsentOverlay(final String sessionId,
+                                           final String requesterId,
+                                           HdPromptCallback callback) {
+        final GuardAccessibilityService s = instance;
+        if (s == null) return false;
+        s.overlayHandler.post(new Runnable() {
+            @Override public void run() {
+                s.showHdOverlay(sessionId, requesterId, callback);
+            }
+        });
+        return true;
+    }
+
+    static void dismissHdConsentOverlay(final String reason) {
+        final GuardAccessibilityService s = instance;
+        if (s == null) return;
+        s.overlayHandler.post(new Runnable() {
+            @Override public void run() { s.dismissHdOverlay(reason); }
+        });
+    }
+
+    private void showHdOverlay(final String sessionId,
+                               final String requesterId,
+                               HdPromptCallback callback) {
+        if (hdOverlayView != null) dismissHdOverlay("replaced");
+        if (overlayView != null) dismissOverlay("replaced");
+        WindowManager wm = (WindowManager) getSystemService(WINDOW_SERVICE);
+        if (wm == null) {
+            if (callback != null) callback.onHdPrompt(sessionId, "failed");
+            return;
+        }
+        FrameLayout root = new FrameLayout(this);
+        root.setBackgroundColor(0xB3000000);
+        root.setClickable(true);
+
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setGravity(Gravity.CENTER_HORIZONTAL);
+        card.setBackground(roundedBg(Color.WHITE, 24));
+        card.setElevation(dp(8));
+        card.setPadding(dp(28), dp(28), dp(28), dp(24));
+
+        ImageView icon = new ImageView(this);
+        icon.setImageResource(R.drawable.ic_app_icon);
+        icon.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        icon.setContentDescription("学伴守护图标");
+        card.addView(icon, new LinearLayout.LayoutParams(dp(64), dp(64)));
+
+        TextView title = new TextView(this);
+        title.setText("家长请求高清实时画面");
+        title.setTextSize(22);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setTextColor(Color.rgb(15, 23, 42));
+        title.setGravity(Gravity.CENTER);
+        title.setPadding(0, dp(14), 0, dp(8));
+        card.addView(title);
+
+        TextView body = new TextView(this);
+        body.setText("点“知道了”后，系统会再问一次是否允许共享整个屏幕，"
+                + "点“允许/开始”即可。共享期间通知栏会显示提示，"
+                + "也可以随时在通知栏停止。");
+        body.setTextSize(16);
+        body.setTextColor(Color.rgb(71, 85, 105));
+        body.setGravity(Gravity.CENTER);
+        body.setLineSpacing(dp(4), 1.2f);
+        body.setPadding(0, 0, 0, dp(20));
+        card.addView(body);
+
+        Button allow = new Button(this);
+        allow.setText("知道了");
+        allow.setTextSize(18);
+        allow.setTextColor(Color.WHITE);
+        allow.setAllCaps(false);
+        allow.setTypeface(Typeface.DEFAULT_BOLD);
+        allow.setBackground(roundedBg(Color.rgb(37, 99, 235), 14));
+        allow.setMinHeight(dp(56));
+        allow.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                // Launch FIRST, while this card (visible window)
+                // and the tap (user interaction) still exist:
+                // dismissing first throws away exactly the
+                // background-launch exemption we rely on, and a
+                // blocked launch throws no exception to catch.
+                try {
+                    Intent i = new Intent(
+                            GuardAccessibilityService.this,
+                            HdConsentActivity.class);
+                    i.putExtra(HdConsentActivity.EXTRA_SESSION,
+                            sessionId);
+                    i.putExtra(HdConsentActivity.EXTRA_REQUESTER,
+                            requesterId);
+                    i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(i);
+                } catch (Exception ignored) {}
+                dismissHdOverlay("tapped");
+            }
+        });
+        card.addView(allow, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        int screenW = getResources().getDisplayMetrics().widthPixels;
+        int cardW = Math.min(screenW - dp(48), dp(560));
+        FrameLayout.LayoutParams cardLp = new FrameLayout.LayoutParams(
+                cardW, FrameLayout.LayoutParams.WRAP_CONTENT);
+        cardLp.gravity = Gravity.CENTER;
+        root.addView(card, cardLp);
+
+        WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                android.graphics.PixelFormat.TRANSLUCENT);
+        lp.gravity = Gravity.CENTER;
+        try {
+            wm.addView(root, lp);
+        } catch (Exception e) {
+            if (callback != null) callback.onHdPrompt(sessionId, "failed");
+            return;
+        }
+        hdOverlayView = root;
+        hdOverlaySessionId = sessionId == null ? "" : sessionId;
+        hdOverlayCallback = callback;
+        overlayHandler.removeCallbacks(hdOverlayTimeout);
+        overlayHandler.postDelayed(hdOverlayTimeout, 70000L);
+        vibrateAlert();
+        if (callback != null) callback.onHdPrompt(sessionId, "shown");
+    }
+
+    /** Main thread. */
+    private void dismissHdOverlay(String reason) {
+        overlayHandler.removeCallbacks(hdOverlayTimeout);
+        View view = hdOverlayView;
+        String sessionId = hdOverlaySessionId;
+        HdPromptCallback cb = hdOverlayCallback;
+        hdOverlayView = null;
+        hdOverlaySessionId = "";
+        hdOverlayCallback = null;
+        if (view != null) {
+            try {
+                WindowManager wm = (WindowManager)
+                        getSystemService(WINDOW_SERVICE);
+                if (wm != null) wm.removeView(view);
+            } catch (Exception ignored) {}
+        }
+        if (cb != null && sessionId.length() > 0) {
+            try { cb.onHdPrompt(sessionId, reason); }
             catch (Exception ignored) {}
         }
     }

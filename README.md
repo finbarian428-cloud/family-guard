@@ -5,8 +5,8 @@
 
 ![监控端首页](screenshots/01-monitor-home.jpg)
 
-> 当前版本：v1.0.0  
-> Current version: v1.0.0  
+> 当前版本：v1.3.0  
+> Current version: v1.3.0  
 > 应用界面目前为简体中文；英文说明主要供开发者和海外用户了解项目。  
 > The app UI is currently in Simplified Chinese. The English section is for developers and international readers.
 
@@ -28,6 +28,9 @@
 - 白名单模式：只允许选定的学习应用
 - 黑名单/白名单冲突提示与自动二选一
 - 截图巡查：远程查看当前画面，按保留设置自动清理
+- 实时画面（同一 Wi-Fi）：静默模式无弹窗约每秒一帧，高清模式共享整个屏幕、画面流畅，可横屏满屏观看；只走局域网、不保存
+- 常用应用：黑/白名单里常用应用排在最前，长按可置顶
+- 系统必需组件（桌面、系统界面、输入法、电话等）始终允许，不用选
 - 全屏提醒：预设或自定义内容，孩子确认后返回回执
 - 单应用每日/单次限时，孩子可申请延时
 - 远程休息、番茄钟悬浮倒计时
@@ -85,7 +88,7 @@
 
 ### 捐赠
 
-v1.0.0 不设付费墙。应用“设置”中有“支持开发（自愿捐赠）”入口；捐赠完全自愿，不影响任何功能。
+不设付费墙。应用“设置”中有“支持开发（自愿捐赠）”入口；捐赠完全自愿，不影响任何功能。
 
 ### 反馈问题
 
@@ -121,6 +124,9 @@ Instead of only reporting screen time after the fact, FamilyGuard shows what the
 - Allowlist mode for approved learning apps only
 - Conflict prompts so an app cannot remain on both lists
 - On-demand screenshot check with automatic retention cleanup
+- Live view on the same Wi-Fi: silent mode (~1 fps, no prompt) or HD whole-screen sharing with landscape fullscreen viewing; LAN-only, never saved
+- Frequent apps pinned first in blocklist/allowlist pickers
+- Essential system components (launcher, system UI, input method, phone) always allowed
 - Full-screen reminders with acknowledgement receipts
 - Per-app daily/session limits and child extension requests
 - Remote rest breaks and a Pomodoro timer with a floating countdown

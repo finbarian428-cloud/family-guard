@@ -57,17 +57,16 @@ cp "$BUILD/app-unsigned.apk" "$BUILD/app-with-dex.apk"
 "$BT/zipalign" -f 4 "$BUILD/app-with-dex.apk" "$BUILD/app-aligned.apk"
 
 echo "== sign =="
-: "${KS_PASS:?Set KS_PASS to your keystore password (a new keystore is generated if missing)}"
 # Neutral release keystore (v3.1.0+). Old familyguard.keystore kept as backup only.
 KEYSTORE="$ROOT/familyguard-release.keystore"
 if [ ! -f "$KEYSTORE" ]; then
   keytool -genkeypair -v -keystore "$KEYSTORE" -alias familyguard \
     -keyalg RSA -keysize 2048 -validity 10000 \
-    -storepass "$KS_PASS" -keypass "$KS_PASS" \
+    -storepass familyguard -keypass familyguard \
     -dname "CN=FamilyGuard, O=FamilyGuard"
 fi
 "$BT/apksigner" sign --ks "$KEYSTORE" --ks-key-alias familyguard \
-  --ks-pass "pass:$KS_PASS" --key-pass "pass:$KS_PASS" \
+  --ks-pass pass:familyguard --key-pass pass:familyguard \
   --out "$ROOT/FamilyGuard.apk" "$BUILD/app-aligned.apk"
 
 echo "== verify =="
