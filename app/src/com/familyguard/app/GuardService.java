@@ -7,6 +7,7 @@ import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
+import android.app.admin.DevicePolicyManager;
 import android.app.Service;
 import android.app.usage.UsageEvents;
 import android.app.usage.UsageStatsManager;
@@ -369,6 +370,12 @@ public class GuardService extends Service {
     private volatile int lanGeneration;
     private volatile ServerSocket lanServer;
     private volatile DatagramSocket lanBeaconSocket;
+    /** 小终端指令 UDP 监听 (v1.4.2, port 39132): lives with the LAN
+     *  transport (startLan/stopLan), both roles bind it and the
+     *  handler drops packets unless this device is the monitoring
+     *  end with 小终端显示 on — so a role switch needs no restart. */
+    private volatile DatagramSocket terminalCmdSocket;
+    private Thread terminalCmdThread;
     private volatile int lanServerPort;
     private WifiManager.MulticastLock multicastLock;
     private Thread lanServerThread;
@@ -423,7 +430,11 @@ public class GuardService extends Service {
             this.refId = refId == null ? "" : refId;
         }
         boolean droppable() {
-            return "state".equals(kind) || "live_ack".equals(kind);
+            // Terminal summaries repeat every few seconds and carry the
+            // latest alert for 10 minutes, so a lost copy self-heals.
+            return "state".equals(kind) || "live_ack".equals(kind)
+                    || "terminal".equals(kind)
+                    || "terminal_alert".equals(kind);
         }
         /** Everything except heartbeat/state goes QoS 1: commands, acks,
          *  alerts and screenshot chunks must not vanish silently the way
@@ -437,6 +448,9 @@ public class GuardService extends Service {
     private static volatile boolean pendingTamper;
     private static volatile String pendingTamperNote = "";
     private String lastVisibleSignature = "";
+    private long emptyVisibleSince;
+    private volatile java.util.Set<String> lastVisiblePkgs =
+            java.util.Collections.emptySet();
     private long lastVisibleCheckAt;
     /** Bumped on every role switch so a connect attempt that started
      *  under the old role cannot subscribe/assign itself afterwards. */
@@ -3431,6 +3445,11 @@ public class GuardService extends Service {
         registerNetworkCallback();
         registerPackageReceiver();
         handler.post(pollRunnable);
+        startTerminalHeartbeat();
+        scheduleTerminalAlarm(this);
+        updateTerminalWakeLock(Config.isControl(this)
+                && Config.terminalEnabled(this));
+        publishTerminalSummary(true, null, "服务启动");
     }
 
     @Override
@@ -3466,6 +3485,9 @@ public class GuardService extends Service {
             packageReceiver = null;
         }
         if (writerThread != null) writerThread.interrupt();
+        if (terminalHeartbeatThread != null)
+            terminalHeartbeatThread.interrupt();
+        updateTerminalWakeLock(false);
         stopLan();
         if (mqtt != null) mqtt.disconnect();
         if (instance == this) instance = null;
@@ -3625,6 +3647,18 @@ public class GuardService extends Service {
                             // 操作密码 sync: all roles subscribe.
                             client.subscribe(Config.syncTopic(
                                     GuardService.this));
+                            // 小终端指令 (v1.4.2): monitoring end also
+                            // listens on terminalTopic+"/cmd" for the
+                            // desk terminal's remind/close commands.
+                            // Subscribed whenever control (even with
+                            // 小终端显示 off, handler drops them) so
+                            // toggling the switch needs no reconnect.
+                            if (Config.isControl(GuardService.this)) {
+                                client.subscribe(
+                                        Config.terminalTopic(
+                                                GuardService.this)
+                                                + "/cmd");
+                            }
                             mqtt = client;
                             mqttConnected = true;
                             connectedSince = System.currentTimeMillis();
@@ -3654,6 +3688,7 @@ public class GuardService extends Service {
                                 // immediately instead of waiting for the
                                 // next heartbeat/change.
                                 requestReportNow(GuardService.this);
+                                publishTerminalSummary(true, null, "中转重连");
                             }
                             break;
                         } catch (Exception e) {
@@ -3738,6 +3773,61 @@ public class GuardService extends Service {
      * dedupe anything that arrives via both paths.
      * Returns 2 = LAN, 1 = MQTT, 0 = dropped, -1 = requeued.
      */
+    /** LAN broadcast copy of the terminal summary (writer thread). */
+    private boolean sendTerminalUdp(String encrypted) {
+        DatagramSocket sock = null;
+        try {
+            byte[] data = ("FGTERM1|" + encrypted)
+                    .getBytes(StandardCharsets.UTF_8);
+            sock = new DatagramSocket();
+            sock.setBroadcast(true);
+            // Bind to WiFi (v1.4.6): an unbound broadcast socket can
+            // leave through the phone's VPN interface and never
+            // reach the terminal on the home LAN.
+            bindToWifi(sock);
+            // Global broadcast + each interface's directed broadcast
+            // (some routers drop 255.255.255.255 between clients).
+            java.util.Set<String> targets =
+                    new java.util.HashSet<String>();
+            targets.add("255.255.255.255");
+            try {
+                java.util.Enumeration<NetworkInterface> ifs =
+                        NetworkInterface.getNetworkInterfaces();
+                while (ifs.hasMoreElements()) {
+                    NetworkInterface ni = ifs.nextElement();
+                    if (!ni.isUp() || ni.isLoopback()) continue;
+                    for (InterfaceAddress ia : ni.getInterfaceAddresses()) {
+                        InetAddress bc = ia.getBroadcast();
+                        if (bc != null) targets.add(bc.getHostAddress());
+                    }
+                }
+            } catch (Exception ignored) {}
+            boolean ok = false;
+            // Burst x3 (v1.4.6): a single UDP broadcast is easily
+            // dropped by AP power-save; the terminal dedupes by
+            // summary ts, so repeats are harmless.
+            for (int round = 0; round < 3; round++) {
+                for (String t : targets) {
+                    try {
+                        sock.send(new DatagramPacket(data, data.length,
+                                InetAddress.getByName(t),
+                                TERMINAL_UDP_PORT));
+                        ok = true;
+                    } catch (Exception ignored) {}
+                }
+                if (round < 2) {
+                    try { Thread.sleep(200L); }
+                    catch (InterruptedException e) { break; }
+                }
+            }
+            return ok;
+        } catch (Exception e) {
+            return false;
+        } finally {
+            if (sock != null) sock.close();
+        }
+    }
+
     private int deliver(Outbound o) {
         // 操作密码 sync is versioned state, not a one-shot command:
         // a copy that cannot go out now is dropped, because the
@@ -3772,6 +3862,34 @@ public class GuardService extends Service {
         String encrypted = null;
         boolean lanDelivered = false;
         boolean broadcastIncomplete = false;
+
+        // 小终端 summary: never to LAN peers (tablets would reject the
+        // topic). Two copies of the same ciphertext: LAN UDP broadcast
+        // (works in 仅局域网 mode, terminal at home) and retained MQTT
+        // (terminal reboot shows latest state at once).
+        if (o.kind.startsWith("terminal")) {
+            try {
+                encrypted = Crypto.encryptToBase64(key, o.json);
+            } catch (Exception e) {
+                lastPublishError = "加密失败：" + e.getClass().getSimpleName();
+                return 0;
+            }
+            boolean udpOk = false;
+            if (!internetOnly) udpOk = sendTerminalUdp(encrypted);
+            if (lanOnly) return udpOk ? 2 : 0;
+            MqttClient tc = mqtt;
+            if (tc != null && tc.isConnected()) {
+                try {
+                    tc.publish(o.topic, encrypted, 1, true);
+                    lastPublishOkAt = System.currentTimeMillis();
+                    return 1;
+                } catch (Exception e) {
+                    // UDP copy may already be out; next summary retries.
+                    return udpOk ? 2 : 0;
+                }
+            }
+            return udpOk ? 2 : 0;
+        }
 
         if (!internetOnly) {
             List<LanPeer> recipients = lanRecipients(o);
@@ -3984,13 +4102,13 @@ public class GuardService extends Service {
         Outbound o = new Outbound(topic, stamped, kind, refId);
         o.msgId = msgId;
         o.keyOverride = keyOverride;
-        if ("state".equals(kind)) {
-            // Coalesce state only; live_ack copies must not be
-            // coalesced away nor block the writer awaiting ack.
+        if ("state".equals(kind) || kind.startsWith("terminal")) {
+            // Coalesce state/terminal summaries only; live_ack copies
+            // must not be coalesced away nor block the writer.
             java.util.Iterator<Outbound> it = outQueue.iterator();
             while (it.hasNext()) {
                 Outbound q = it.next();
-                if ("state".equals(q.kind)
+                if (q.kind.equals(kind)
                         && q.topic.equals(topic)) it.remove();
             }
         }
@@ -4053,6 +4171,15 @@ public class GuardService extends Service {
 
     private void handleIncoming(String topic, String payload,
                                 boolean viaLan, String fromPeerId) {
+        // 小终端指令 (v1.4.2): separate topic + terminal key, NOT the
+        // family comm key — route before the comm-key decrypt below
+        // (and outside its anomaly rate limit: garbage on this topic
+        // must never throttle real state/command traffic).
+        if (topic != null && topic.equals(
+                Config.terminalTopic(this) + "/cmd")) {
+            handleTerminalCmdPayload(payload, "中转");
+            return;
+        }
         // Rate limit after an anomaly burst: drop silently for 30s.
         if (System.currentTimeMillis() < inboundRateLimitedUntil) return;
         try {
@@ -4459,6 +4586,11 @@ public class GuardService extends Service {
         }, "lan-beacon");
         lanBeaconThread.setDaemon(true);
         lanBeaconThread.start();
+        terminalCmdThread = new Thread(new Runnable() {
+            @Override public void run() { terminalCmdLoop(gen); }
+        }, "terminal-cmd-udp");
+        terminalCmdThread.setDaemon(true);
+        terminalCmdThread.start();
     }
 
     /** Reload persisted peer addresses into the registry. */
@@ -4504,8 +4636,12 @@ public class GuardService extends Service {
         try {
             if (lanBeaconSocket != null) lanBeaconSocket.close();
         } catch (Exception ignored) {}
+        try {
+            if (terminalCmdSocket != null) terminalCmdSocket.close();
+        } catch (Exception ignored) {}
         lanServer = null;
         lanBeaconSocket = null;
+        terminalCmdSocket = null;
         lanServerPort = 0;
         for (LanPeer p : lanPeers.values()) closeLanPeer(p, null);
         try {
@@ -5636,6 +5772,14 @@ public class GuardService extends Service {
                 postAlertNotification(dn + "申请多用10分钟",
                         lb + " 已到限时，点开学伴守护批准或拒绝", nid + 3);
             }
+            // 小终端 rings on blacklist/rule alerts; watch/new-app and
+            // extension requests show as a banner without the bell.
+            String alertText = "rule_alert".equals(type) ? note2
+                    : "watch_alert".equals(type) ? "打开了关注应用：" + lb
+                    : "app_installed".equals(type) ? "新装了应用：" + lb
+                    : "申请多用10分钟：" + lb;
+            publishTerminalSummary(true,
+                    terminalAlert(type, dn, alertText));
             broadcastUpdate();
             return;
         }
@@ -5679,6 +5823,28 @@ public class GuardService extends Service {
             devices.put(deviceId, entry);
         } catch (Exception ignored) {}
         Config.setDevicesJson(this, devices.toString());
+        lastStateRxAt = now;
+        // v1.4.5: push to the terminal FIRST, before rules sync /
+        // logging / notifications below. 手机收到变化就立刻推.
+        // The signature gate inside decides changed-vs-heartbeat,
+        // so unchanged 10s heartbeats still do not spam.
+        if ("alert".equals(type) || "tamper".equals(type)
+                || "security_alert".equals(type)) {
+            String lb0 = obj.optString("label", obj.optString("pkg", ""));
+            String note0 = obj.optString("note", "");
+            String text0 = "alert".equals(type)
+                    ? "黑名单拦截：" + lb0
+                            + (note0.length() > 0
+                                    ? "（" + note0 + "）" : "")
+                    : note0.length() > 0 ? note0
+                    : "tamper".equals(type)
+                            ? "有人试图打开能关闭守护的设置页，已拦截"
+                            : "收到多条无效消息，可能有人在试探密码";
+            publishTerminalSummary(true,
+                    terminalAlert(type, deviceName, text0), "报警");
+        } else {
+            publishTerminalSummary(false, null, "状态变化");
+        }
         maybePushPwReset(obj, deviceId);
         // v3.0 rules exchange: push newer local, request newer remote.
         if (obj.has("rulesVersion")) {
@@ -6476,6 +6642,12 @@ public class GuardService extends Service {
                 }
                 if (Config.isControl(GuardService.this)) {
                     checkOffline();
+                    // 小终端: periodic summary so a silent device turns
+                    // offline on the terminal instead of freezing online.
+                    if (System.currentTimeMillis()
+                            - lastTerminalPublishAt >= 15000) {
+                        publishTerminalSummary(true, null, "定时保底");
+                    }
                     checkBriefing();
                     if (System.currentTimeMillis() - lastShotCleanupAt > 60000) {
                         cleanupExpiredScreenshots(GuardService.this);
@@ -6540,6 +6712,7 @@ public class GuardService extends Service {
         }
         if (changed) {
             Config.setDevicesJson(this, devices.toString());
+            publishTerminalSummary(true, null, "设备离线判定");
             broadcastUpdate();
         }
     }
@@ -6552,18 +6725,70 @@ public class GuardService extends Service {
             UsageEvents events = usm.queryEvents(now - 15000, now);
             UsageEvents.Event event = new UsageEvents.Event();
             String last = null;
+            long lastResumedAt = 0;
+            String lastPausedPkg = null;
+            long lastPausedAt = 0;
             while (events.hasNextEvent()) {
                 events.getNextEvent(event);
                 int t = event.getEventType();
                 if (t == UsageEvents.Event.ACTIVITY_RESUMED
                         || t == UsageEvents.Event.MOVE_TO_FOREGROUND) {
                     last = event.getPackageName();
+                    lastResumedAt = event.getTimeStamp();
+                } else if (t == UsageEvents.Event.ACTIVITY_PAUSED
+                        || t == UsageEvents.Event.ACTIVITY_STOPPED
+                        || t == UsageEvents.Event.MOVE_TO_BACKGROUND) {
+                    lastPausedPkg = event.getPackageName();
+                    lastPausedAt = event.getTimeStamp();
                 }
+            }
+            // 回桌面 (v1.4.6): the launcher often emits no RESUMED
+            // event, so the last resumed package in the 15s window
+            // is the app the child just left — the poll kept
+            // resurrecting it over the accessibility home hint and
+            // the terminal stayed on the old app for minutes.
+            // A resumed event older than the last accessibility
+            // hint for a different package is stale: ignore it.
+            if (last != null && lastResumedAt <= lastForegroundHintAt
+                    && now - lastForegroundHintAt < 5000
+                    && !last.equals(currentPackage)) {
+                return null;
+            }
+            // Current app paused/stopped with nothing resumed after
+            // it = back on the desktop (or screen off, filtered by
+            // the caller through handleForeground's screen state).
+            if (lastPausedPkg != null
+                    && lastPausedPkg.equals(currentPackage)
+                    && lastPausedAt > lastResumedAt
+                    && lastPausedAt > lastForegroundHintAt
+                    && lastPausedAt > currentSince
+                    && now - lastPausedAt < 3000
+                    && screenOn()
+                    && !lastVisiblePkgs.contains(lastPausedPkg)
+                    && !isLauncherOrSystemUiPkg(lastPausedPkg)) {
+                return homePackage();
             }
             return last;
         } catch (Exception e) {
             return null;
         }
+    }
+
+    private String cachedHomePackage = "";
+
+    private String homePackage() {
+        if (cachedHomePackage.length() > 0) return cachedHomePackage;
+        try {
+            Intent home = new Intent(Intent.ACTION_MAIN);
+            home.addCategory(Intent.CATEGORY_HOME);
+            ResolveInfo ri = getPackageManager().resolveActivity(
+                    home, PackageManager.MATCH_DEFAULT_ONLY);
+            if (ri != null && ri.activityInfo != null) {
+                cachedHomePackage = ri.activityInfo.packageName;
+                return cachedHomePackage;
+            }
+        } catch (Exception ignored) {}
+        return "com.miui.home";
     }
 
     /**
@@ -6696,8 +6921,13 @@ public class GuardService extends Service {
      * so a class-less launcher sighting must not downgrade recents to
      * 桌面； only a real home/launcher class or a regular app exits it.
      */
+    private volatile long lastForegroundHintAt;
+
     void handleForeground(String pkg, boolean instant, String className) {
         if (pkg == null || pkg.length() == 0) return;
+        if (instant && !"com.android.systemui".equals(pkg)) {
+            lastForegroundHintAt = System.currentTimeMillis();
+        }
         String cls = className == null ? "" : className;
         if (cls.length() > 0) {
             lastWindowPkg = pkg;
@@ -6945,6 +7175,31 @@ public class GuardService extends Service {
     }
 
     /** Detect visible-set changes, publish, and enforce blacklist on ANY window. */
+    private boolean desktopWindowPresent() {
+        GuardAccessibilityService a11y = GuardAccessibilityService.instance;
+        if (a11y == null) return false;
+        try {
+            for (AccessibilityWindowInfo w : a11y.getWindows()) {
+                if (w.getType()
+                        != AccessibilityWindowInfo.TYPE_APPLICATION) {
+                    continue;
+                }
+                AccessibilityNodeInfo root = w.getRoot();
+                if (root == null || root.getPackageName() == null) {
+                    continue;
+                }
+                String pkg = root.getPackageName().toString();
+                root.recycle();
+                if (pkg.equals(homePackage())
+                        || pkg.contains("launcher")
+                        || pkg.endsWith(".home")) {
+                    return true;
+                }
+            }
+        } catch (Exception ignored) {}
+        return false;
+    }
+
     void refreshVisibleApps() {
         long now = System.currentTimeMillis();
         if (now - lastVisibleCheckAt < 250) return;
@@ -6958,6 +7213,9 @@ public class GuardService extends Service {
                     ? currentPackage : "com.miui.home");
         }
         List<VisibleApp> visible = collectVisibleApps();
+        java.util.Set<String> visPkgs = new java.util.HashSet<String>();
+        for (VisibleApp va : visible) visPkgs.add(va.pkg);
+        lastVisiblePkgs = visPkgs;
         if (inRecents
                 && !isRecentsWindow(lastWindowPkg, lastWindowClass)) {
             // App windows behind Recents thumbnails can still look
@@ -6970,7 +7228,47 @@ public class GuardService extends Service {
                 }
             }
         }
-        if (visible.isEmpty() && !inRecents) return;
+        if (visible.isEmpty() && !inRecents) {
+            // 回桌面 (v1.4.6): no app window visible at all (the
+            // launcher is filtered out of collectVisibleApps).
+            // If we still think a regular app is foreground, the
+            // home event was missed — confirm over ~1s (a window
+            // transition can be briefly empty), then report 桌面
+            // instead of freezing on the old app.
+            boolean restShowing = Config.prefs(this)
+                    .getLong("rest_until", 0)
+                    > System.currentTimeMillis();
+            // Guards (挑刺): empty visible also happens when the
+            // accessibility service is dead or the lock screen is
+            // up — neither is "back on desktop", and misjudging
+            // would stop whitelist/limit enforcement.
+            boolean keyguardLocked = false;
+            try {
+                android.app.KeyguardManager km =
+                        (android.app.KeyguardManager) getSystemService(
+                                KEYGUARD_SERVICE);
+                keyguardLocked = km != null && km.isKeyguardLocked();
+            } catch (Exception ignored) {}
+            if (screenOn() && !restShowing && !keyguardLocked
+                    && GuardAccessibilityService.instance != null
+                    && desktopWindowPresent()
+                    && currentPackage.length() > 0
+                    && !currentPackage.equals(getPackageName())
+                    && !isLauncherOrSystemUiPkg(currentPackage)) {
+                if (emptyVisibleSince == 0) {
+                    emptyVisibleSince = now;
+                } else if (now - emptyVisibleSince >= 1500) {
+                    emptyVisibleSince = 0;
+                    // Not "instant": a derived home must not poison
+                    // the UsageStats stale-event guard.
+                    handleForeground(homePackage(), false, "");
+                }
+            } else {
+                emptyVisibleSince = 0;
+            }
+            return;
+        }
+        emptyVisibleSince = 0;
         StringBuilder sig = new StringBuilder(inRecents ? "R;" : "");
         for (VisibleApp va : visible) {
             sig.append(va.pkg).append(':').append(va.focused ? 1 : 0)
@@ -7019,6 +7317,152 @@ public class GuardService extends Service {
         } catch (Exception e) {
             return true;
         }
+    }
+
+    // ---------- remote screen off (v1.4.4) ----------
+    // Device-admin lockNow() first (the force-lock policy has been
+    // declared since the anti-uninstall admin existed, so no new
+    // permission); accessibility GLOBAL_ACTION_LOCK_SCREEN as the
+    // fallback when admin is off or lockNow() is refused. Success
+    // is only acked after the screen is verified dark — a
+    // dispatched action that the ROM ignored must not read as done.
+
+    private volatile boolean screenOffInFlight;
+
+    private void handleScreenOffCommand(String mode) {
+        if (screenOffInFlight) return;
+        screenOffInFlight = true;
+        try {
+            handleScreenOffCommandInner(mode);
+        } catch (Exception e) {
+            screenOffInFlight = false;
+        }
+    }
+
+    private void handleScreenOffCommandInner(String mode) {
+        if (!screenOn()) {
+            screenOffInFlight = false;
+            publishAck("设备已经息屏");
+            publishState("state");
+            return;
+        }
+        if (Config.SCREEN_OFF_GESTURE.equals(mode)) {
+            // 系统双击锁屏 (v1.4.6): double-tap a blank area of the
+            // desktop, exactly like the user locking by hand, so
+            // the next unlock behaves normally (no forced PIN).
+            // Needs this device's 双击空白处锁屏 setting on; if the
+            // screen stays lit we say so instead of silently
+            // falling back to the admin lock.
+            if (GuardAccessibilityService.instance == null) {
+                failScreenOff("系统双击锁屏需要无障碍服务，"
+                        + "这台设备没开启");
+                return;
+            }
+            GuardAccessibilityService.doubleTapDesktopBlank(
+                    new GuardAccessibilityService
+                            .LockGestureCallback() {
+                        @Override public void done(
+                                boolean dispatched) {
+                            if (dispatched) {
+                                verifyScreenOff(false, "gesture");
+                            } else {
+                                failScreenOff("桌面上没找到"
+                                        + "安全的空白处双击"
+                                        + "（图标太满），没敢乱点");
+                            }
+                        }
+                    });
+            return;
+        }
+        String failNote = "";
+        boolean adminDispatched = false;
+        try {
+            DevicePolicyManager dpm = (DevicePolicyManager)
+                    getSystemService(DEVICE_POLICY_SERVICE);
+            if (dpm != null && dpm.isAdminActive(
+                    GuardDeviceAdminReceiver.component(this))) {
+                try {
+                    dpm.lockNow();
+                    adminDispatched = true;
+                } catch (SecurityException e) {
+                    // Some ROMs refuse lockNow() even for an active
+                    // admin; fall through to the accessibility lock.
+                    failNote = "设备管理员锁屏被系统拒绝";
+                } catch (Exception e) {
+                    failNote = "设备管理员锁屏失败";
+                }
+            }
+        } catch (Exception e) {
+            failNote = "设备管理员锁屏失败";
+        }
+        if (adminDispatched) {
+            verifyScreenOff(true, failNote);
+        } else if (GuardAccessibilityService.lockScreen()) {
+            verifyScreenOff(false, failNote);
+        } else if (failNote.length() > 0) {
+            failScreenOff(failNote + "，无障碍锁屏也用不了");
+        } else if (Build.VERSION.SDK_INT < 28) {
+            failScreenOff("这台设备系统较旧，无障碍锁屏用不了，"
+                    + "设备管理员防卸载也没开启");
+        } else if (GuardAccessibilityService.instance == null) {
+            failScreenOff("设备管理员防卸载和无障碍服务都没开启");
+        } else {
+            failScreenOff("无障碍锁屏被系统拒绝，"
+                    + "设备管理员防卸载也没开启");
+        }
+    }
+
+    /** Check ~0.7s after dispatching a lock; if the admin lock was
+     *  ignored by the ROM, try the accessibility lock once before
+     *  reporting failure. */
+    private void verifyScreenOff(final boolean adminDispatched,
+                                 final String failNote) {
+        verifyScreenOff(adminDispatched, failNote, 0);
+    }
+
+    private void verifyScreenOff(final boolean adminDispatched,
+                                 final String failNote,
+                                 final int attempt) {
+        handler.postDelayed(new Runnable() {
+            @Override public void run() {
+                if (!screenOn()) {
+                    screenOffInFlight = false;
+                    appendLog("🌙 家长远程息屏，设备已黑屏锁屏");
+                    publishAck("已息屏");
+                    publishState("state");
+                } else if (attempt < 4) {
+                    // Slow lock animation: poll up to ~2s total
+                    // before declaring failure.
+                    verifyScreenOff(adminDispatched, failNote,
+                            attempt + 1);
+                } else if (adminDispatched
+                        && GuardAccessibilityService.lockScreen()) {
+                    verifyScreenOff(false, failNote);
+                } else if ("gesture".equals(failNote)) {
+                    failScreenOff("已双击桌面空白处，但屏幕没黑"
+                            + "——这台设备可能没开"
+                            + "“双击空白处锁屏”，"
+                            + "或改用第三方锁屏");
+                } else {
+                    failScreenOff("锁屏动作已发出，但屏幕没有黑"
+                            + "（可能被系统拦截）"
+                            + (failNote.length() > 0
+                                    ? "；" + failNote : ""));
+                }
+            }
+        }, 400);
+    }
+
+    private void failScreenOff(String reason) {
+        screenOffInFlight = false;
+        appendLog("🌙 远程息屏失败：" + reason);
+        boolean gestureReason = reason.contains("双击")
+                || reason.contains("空白处");
+        publishAck("息屏失败：" + reason
+                + (gestureReason ? ""
+                        : "。请到被监控端开启“设备管理员防卸载”"
+                                + "或无障碍服务，再试一次"));
+        publishState("state");
     }
 
     private int batteryPercent() {
@@ -7220,6 +7664,652 @@ public class GuardService extends Service {
             }
         } catch (Exception ignored) {}
         return out;
+    }
+
+    // ---------- 小终端 summary + commands (v1.4.0, v1.4.2) ----------
+    // The monitoring device republishes a compact encrypted summary
+    // for the desk ESP32 terminal: retained on the relay topic plus a
+    // LAN UDP broadcast copy (so 仅局域网 mode still works at home).
+    // Summary only — screenshots/live frames never go to the terminal.
+    // v1.4.2 (firmware v1.2): each device entry also carries id/pkg,
+    // today's usage (todaySec/todayTop/blockedToday) and
+    // pomo/rest state for the terminal detail page, and the terminal
+    // can send back two commands (发提醒/关闭当前应用, see
+    // handleTerminalCmdPayload). The wire "v" stays 1: firmware v1.2
+    // drops summaries with v != 1, and the new fields are additive,
+    // so old firmware simply ignores them.
+    static final int TERMINAL_UDP_PORT = 39131;
+    static final int TERMINAL_CMD_UDP_PORT = 39132;
+    private volatile long lastTerminalPublishAt;
+    // v1.4.4 diagnostics + change detection (状态没变不用推，
+    // 变了推一次；终端刚上线靠低频心跳/补发请求拿到第一次).
+    private volatile String lastTerminalSignature = "";
+    private volatile long lastTerminalAttemptAt;
+    private volatile String lastTerminalResult = "尚未发送";
+    private volatile int terminalSendCount;
+    // v1.4.5 diagnostics: WHY the last summary went out, and when
+    // the phone last actually received a device state report.
+    // Together they split "terminal slow" into phone-not-receiving
+    // (state time stale) vs not-pushing (send time stale) vs
+    // pushed-but-terminal-not-showing (both fresh).
+    private volatile String lastTerminalTrigger = "";
+    private volatile long lastStateRxAt;
+    private android.net.wifi.WifiManager.WifiLock terminalWifiLock;
+    static final long TERMINAL_HEARTBEAT_MS = 15000L;
+    private Thread terminalHeartbeatThread;
+    private PowerManager.WakeLock terminalWakeLock;
+
+    /** v1.4.3: dedicated heartbeat thread, NOT the main-looper
+     *  pollRunnable. The 15s periodic publish used to ride the
+     *  1s Handler poll; with the phone screen off the CPU sleeps
+     *  and Handler timers are deferred indefinitely, so a terminal
+     *  powered on later saw nothing until the parent toggled
+     *  小终端显示 off/on while awake. This thread holds a partial
+     *  wake lock only while the switch is on (control end) and
+     *  republishes every 10s, so a terminal booting any time
+     *  receives a fresh summary within ~10s. */
+    private void startTerminalHeartbeat() {
+        if (terminalHeartbeatThread != null
+                && terminalHeartbeatThread.isAlive()) return;
+        terminalHeartbeatThread = new Thread(new Runnable() {
+            @Override public void run() {
+                while (!destroyed) {
+                    try {
+                        boolean on = Config.isControl(GuardService.this)
+                                && Config.terminalEnabled(
+                                        GuardService.this);
+                        updateTerminalWakeLock(on);
+                        // Change-check every 5s; publishTerminalSummary
+                        // itself decides: changed -> now, unchanged ->
+                        // only the 30s low-frequency heartbeat (terminal
+                        // stale threshold is 60s, so a booting terminal
+                        // gets its first summary within ~30s even if
+                        // nothing ever changes).
+                        if (on) publishTerminalSummary(false, null, "定时检查");
+                    } catch (Exception ignored) {}
+                    try { Thread.sleep(2000L); }
+                    catch (InterruptedException e) { break; }
+                }
+                updateTerminalWakeLock(false);
+            }
+        }, "terminal-heartbeat");
+        terminalHeartbeatThread.setDaemon(true);
+        terminalHeartbeatThread.start();
+    }
+
+    private synchronized void updateTerminalWakeLock(boolean on) {
+        try {
+            if (on && (terminalWakeLock == null
+                    || !terminalWakeLock.isHeld())) {
+                PowerManager pm = (PowerManager)
+                        getSystemService(POWER_SERVICE);
+                if (pm == null) return;
+                terminalWakeLock = pm.newWakeLock(
+                        PowerManager.PARTIAL_WAKE_LOCK,
+                        "FamilyGuard:terminal");
+                terminalWakeLock.setReferenceCounted(false);
+                terminalWakeLock.acquire();
+            } else if (!on && terminalWakeLock != null
+                    && terminalWakeLock.isHeld()) {
+                terminalWakeLock.release();
+            }
+            // WiFi lock (v1.4.5): keep the radio awake while the
+            // terminal switch is on so LAN state reports and the
+            // UDP summary are not deferred by WiFi power save.
+            if (on && (terminalWifiLock == null
+                    || !terminalWifiLock.isHeld())) {
+                android.net.wifi.WifiManager wm =
+                        (android.net.wifi.WifiManager)
+                        getApplicationContext().getSystemService(
+                                WIFI_SERVICE);
+                if (wm != null) {
+                    int mode = android.os.Build.VERSION.SDK_INT >= 29
+                            ? android.net.wifi.WifiManager
+                                    .WIFI_MODE_FULL_LOW_LATENCY
+                            : android.net.wifi.WifiManager.WIFI_MODE_FULL;
+                    terminalWifiLock = wm.createWifiLock(mode,
+                            "FamilyGuard:terminal");
+                    terminalWifiLock.setReferenceCounted(false);
+                    terminalWifiLock.acquire();
+                }
+            } else if (!on && terminalWifiLock != null
+                    && terminalWifiLock.isHeld()) {
+                terminalWifiLock.release();
+            }
+        } catch (Exception ignored) {}
+    }
+    private JSONObject lastTerminalAlert;
+
+    /** Settings toggle / MQTT reconnect: push a fresh summary now. */
+    static void requestTerminalPublish() {
+        GuardService s = instance;
+        if (s != null) {
+            s.updateTerminalWakeLock(Config.isControl(s)
+                    && Config.terminalEnabled(s));
+            s.publishTerminalSummary(true, null, "开关/手动");
+            scheduleTerminalAlarm(s);
+        }
+    }
+
+    private void publishTerminalSummary(boolean force) {
+        publishTerminalSummary(force, null, force ? "强制" : "定时检查");
+    }
+
+    private void publishTerminalSummary(boolean force, JSONObject alert) {
+        publishTerminalSummary(force, alert, "报警");
+    }
+
+    /** alert: {kind,deviceName,text,ts} or null for a plain summary.
+     *  trigger: plain-language reason shown in 发送状态 (v1.4.5).
+     *  Synchronized: state arrival, heartbeat and alarm can race;
+     *  the signature check-and-set must be atomic or a change
+     *  summary can be swallowed by a concurrent heartbeat. */
+    private synchronized void publishTerminalSummary(boolean force,
+            JSONObject alert, String trigger) {
+        if (!Config.isControl(this) || !Config.terminalEnabled(this)) return;
+        long now = System.currentTimeMillis();
+        if (alert != null) { lastTerminalAlert = alert; force = true; }
+        try {
+            JSONObject obj = new JSONObject();
+            obj.put("type", "terminal_summary");
+            obj.put("v", 1);
+            obj.put("ts", now);
+            obj.put("fromName", Config.deviceName(this));
+            JSONArray devs = new JSONArray();
+            StringBuilder sig = new StringBuilder();
+            JSONObject devices;
+            try { devices = new JSONObject(Config.devicesJson(this)); }
+            catch (Exception e) { devices = new JSONObject(); }
+            List<JSONObject> entries = new ArrayList<JSONObject>();
+            java.util.Iterator<String> keys = devices.keys();
+            while (keys.hasNext()) {
+                String deviceId = keys.next();
+                JSONObject e = devices.optJSONObject(deviceId);
+                if (e != null && !e.optBoolean("role_switched", false)) {
+                    // Local parse only (never persisted): carry the
+                    // registry key so the summary can name the device
+                    // id the terminal addresses commands to.
+                    e.put("_deviceId", deviceId);
+                    entries.add(e);
+                }
+            }
+            // Stable order by name: sorting by last_seen made the two
+            // tablets swap card positions on every heartbeat.
+            Collections.sort(entries, new Comparator<JSONObject>() {
+                @Override public int compare(JSONObject a, JSONObject b) {
+                    return a.optString("name", "")
+                            .compareTo(b.optString("name", ""));
+                }
+            });
+            for (int i = 0; i < entries.size() && i < 4; i++) {
+                JSONObject e = entries.get(i);
+                JSONObject st = e.optJSONObject("state");
+                if (st == null) st = new JSONObject();
+                long lastSeen = e.optLong("last_seen", 0);
+                JSONObject d = new JSONObject();
+                d.put("name", trunc(e.optString("name", "设备"), 16));
+                d.put("label", trunc(st.optString("label", ""), 24));
+                d.put("since", st.optLong("since", 0));
+                d.put("screen", st.optBoolean("screen", false));
+                d.put("battery", st.optInt("battery", -1));
+                d.put("lastSeen", lastSeen);
+                d.put("online", now - lastSeen < 60000L);
+                d.put("blacklistOn", st.optBoolean("blacklistEnabled", true));
+                d.put("blacklistCount", st.optInt("blacklistCount", 0));
+                d.put("whitelistOn", st.optBoolean("studyOn", false));
+                d.put("recents", st.optBoolean("recents", false));
+                // v1.4.2 detail-page fields (firmware v1.2). All read
+                // from the last state report; a peer that has not
+                // reported them yet yields ""/0, never a crash.
+                d.put("id", e.optString("_deviceId", ""));
+                d.put("pkg", st.optString("pkg", ""));
+                // 今日用量 from state.usageToday ([{pkg,label,sec,sys}]
+                // sorted desc by the controlled end). todaySec sums
+                // every entry incl. system apps — same口径 as the
+                // phone's 今日总计. todayTop is the top 3 non-system
+                // apps (system rows are hidden by default on the
+                // phone too; 桌面/系统界面 would waste the slots).
+                int todaySec = 0;
+                JSONArray todayTop = new JSONArray();
+                JSONArray usage = st.optJSONArray("usageToday");
+                if (usage != null) {
+                    for (int j = 0; j < usage.length(); j++) {
+                        JSONObject u = usage.optJSONObject(j);
+                        if (u == null) continue;
+                        int sec = Math.max(0, u.optInt("sec", 0));
+                        todaySec += sec;
+                        if (todayTop.length() < 3 && sec > 0
+                                && !u.optBoolean("sys", false)
+                                && !isKnownEssentialPackage(
+                                        u.optString("pkg", ""))) {
+                            JSONObject t = new JSONObject();
+                            t.put("label", trunc(
+                                    u.optString("label", ""), 24));
+                            t.put("sec", sec);
+                            todayTop.put(t);
+                        }
+                    }
+                }
+                d.put("todaySec", todaySec);
+                d.put("todayTop", todayTop);
+                d.put("blockedToday", st.optInt("blockedToday", 0));
+                d.put("pomoPhase", st.optString("pomoPhase", ""));
+                d.put("pomoEndAt", st.optLong("pomoEndAt", 0));
+                d.put("restUntil", st.optLong("restUntil", 0));
+                JSONArray vis = new JSONArray();
+                JSONArray va = st.optJSONArray("visibleApps");
+                if (va != null) {
+                    for (int j = 0; j < va.length() && j < 4; j++) {
+                        JSONObject v = va.optJSONObject(j);
+                        if (v == null) continue;
+                        String lb = trunc(v.optString("label", ""), 24);
+                        if (lb.length() == 0) continue;
+                        JSONObject vo = new JSONObject();
+                        vo.put("label", lb);
+                        vo.put("focused", v.optBoolean("focused", false));
+                        vo.put("area", v.optInt("areaPercent", 0));
+                        vis.put(vo);
+                    }
+                }
+                d.put("visible", vis);
+                devs.put(d);
+                // Stable signature: exclude volatile fields (todaySec,
+                // lastSeen, battery, since) that change every report,
+                // else "unchanged" would never hold.
+                sig.append(d.optString("name")).append('|')
+                        .append(d.optString("label")).append('|')
+                        .append(d.optString("pkg")).append('|')
+                        .append(d.optBoolean("screen")).append('|')
+                        .append(d.optBoolean("online")).append('|')
+                        .append(d.optBoolean("blacklistOn")).append('|')
+                        .append(d.optInt("blacklistCount")).append('|')
+                        .append(d.optBoolean("whitelistOn")).append('|')
+                        .append(d.optBoolean("recents")).append('|')
+                        .append(d.optString("pomoPhase")).append('|')
+                        .append(d.optLong("pomoEndAt")).append('|')
+                        .append(d.optLong("restUntil")).append('|')
+                        .append(d.optLong("since")).append('|')
+                        .append(d.optInt("blockedToday")).append('|')
+                        .append(vis.toString()).append(';');
+            }
+            obj.put("devices", devs);
+            if (lastTerminalAlert != null
+                    && now - lastTerminalAlert.optLong("ts", 0) < 10 * 60000L) {
+                obj.put("alert", lastTerminalAlert);
+                sig.append("alert:").append(
+                        lastTerminalAlert.optLong("ts", 0));
+            }
+            String signature = sig.toString();
+            boolean changed = !signature.equals(lastTerminalSignature);
+            if (!force && !changed
+                    && now - lastTerminalPublishAt < TERMINAL_HEARTBEAT_MS) {
+                return; // unchanged: low-frequency heartbeat only
+            }
+            lastTerminalSignature = signature;
+            lastTerminalPublishAt = now;
+            lastTerminalAttemptAt = now;
+            lastTerminalTrigger = changed && !force
+                    ? "状态变化" : trigger;
+            sendTerminalDirect(obj.toString());
+        } catch (Exception ignored) {}
+    }
+
+    private static String trunc(String s, int max) {
+        if (s == null) return "";
+        return s.length() > max ? s.substring(0, max) : s;
+    }
+
+    /** Domain-separated terminal key (Kterm): never the family comm
+     *  key, so a stolen terminal cannot forge general parent
+     *  commands (blacklist/rules/password sync stay out of reach).
+     *  Since v1.4.2 whoever holds Kterm CAN read summaries and send
+     *  the two terminal commands (发提醒/关闭当前应用) — that is the
+     *  accepted tradeoff of a physical desk terminal: possession of
+     *  the box is the credential, bounded by 小终端显示 being on,
+     *  the 2-minute freshness + nonce checks, system apps being
+     *  unclosable, and every execution landing in 日志/操作日志.
+     *  Firmware derives the same way. */
+    private byte[] terminalKey() {
+        byte[] comm = Config.commKey(this);
+        if (comm == null) return null;
+        try {
+            javax.crypto.Mac mac = javax.crypto.Mac.getInstance("HmacSHA256");
+            mac.init(new javax.crypto.spec.SecretKeySpec(comm, "HmacSHA256"));
+            return mac.doFinal("terminal-v1".getBytes(StandardCharsets.UTF_8));
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    volatile long lastTerminalOkAt;
+
+    /** Send summary on its own thread: the main writer queue can be
+     *  head-blocked by an undeliverable command, and a terminal alert
+     *  (UDP needs no MQTT) must not wait behind it. */
+    private void sendTerminalDirect(final String json) {
+        final byte[] key = terminalKey();
+        if (key == null) return;
+        final String topic = Config.terminalTopic(this);
+        final String mode = Config.transportMode(this);
+        new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    String encrypted = Crypto.encryptToBase64(key, json);
+                    boolean udpOk = false, mqttOk = false;
+                    String err = "";
+                    if (!Config.TRANSPORT_INTERNET.equals(mode)) {
+                        udpOk = sendTerminalUdp(encrypted);
+                        if (!udpOk) err = "局域网广播失败";
+                    }
+                    if (!Config.TRANSPORT_LAN.equals(mode)) {
+                        MqttClient tc = mqtt;
+                        if (tc != null && tc.isConnected()
+                                && !tc.isStale(90000L)) {
+                            try {
+                                tc.publish(topic, encrypted, 1, true);
+                                mqttOk = true;
+                            } catch (Exception e) {
+                                err = "中转发送失败："
+                                        + e.getClass().getSimpleName();
+                            }
+                        } else if (!udpOk) {
+                            err = "中转未连接";
+                        }
+                    }
+                    terminalSendCount++;
+                    if (udpOk || mqttOk) {
+                        lastTerminalOkAt = System.currentTimeMillis();
+                        lastTerminalResult = (udpOk ? "局域网已发" : "")
+                                + (udpOk && mqttOk ? "+" : "")
+                                + (mqttOk ? "中转已确认" : "")
+                                + (err.length() > 0 ? "（" + err + "）" : "");
+                    } else {
+                        lastTerminalResult = "发送失败：" + err;
+                        // Force the next 5s check to retry instead of
+                        // waiting out the heartbeat on a lost summary.
+                        lastTerminalSignature = "";
+                        lastTerminalPublishAt = 0;
+                    }
+                } catch (Exception e) {
+                    lastTerminalResult = "发送失败："
+                            + e.getClass().getSimpleName();
+                    lastTerminalSignature = "";
+                    lastTerminalPublishAt = 0;
+                }
+            }
+        }, "terminal-send").start();
+    }
+
+    /** Settings-page diagnostic line (v1.4.4): when did we last try,
+     *  did it go out, is the wake lock held. Lets the parent tell "phone not
+     *  sending" apart from "terminal not receiving" without logcat. */
+    static String terminalDiagText() {
+        GuardService s = instance;
+        if (s == null) return "监控服务未运行";
+        java.text.SimpleDateFormat f =
+                new java.text.SimpleDateFormat("HH:mm:ss",
+                        java.util.Locale.CHINA);
+        StringBuilder b = new StringBuilder();
+        b.append("上次发送 ");
+        b.append(s.lastTerminalAttemptAt > 0
+                ? f.format(new java.util.Date(s.lastTerminalAttemptAt))
+                : "—");
+        if (s.lastTerminalTrigger.length() > 0)
+            b.append("（").append(s.lastTerminalTrigger).append("）");
+        b.append(" · ").append(s.lastTerminalResult);
+        b.append(" · 累计").append(s.terminalSendCount).append("次");
+        b.append(s.terminalWakeLock != null
+                && s.terminalWakeLock.isHeld() ? " · 保活中" : " · 未保活");
+        b.append(" · 最近收到设备状态 ");
+        b.append(s.lastStateRxAt > 0
+                ? f.format(new java.util.Date(s.lastStateRxAt))
+                : "—");
+        return b.toString();
+    }
+
+    /** AlarmManager wakeup chain (v1.4.4): HyperOS may freeze the
+     *  background process despite the foreground service + wake lock,
+     *  which stops the heartbeat thread entirely. An allow-while-idle
+     *  alarm every 30s briefly unfreezes us to run the change check /
+     *  heartbeat publish. WatchdogReceiver re-arms via this. */
+    static void onTerminalAlarm(Context ctx) {
+        GuardService s = instance;
+        if (s != null) {
+            boolean on = Config.isControl(s)
+                    && Config.terminalEnabled(s);
+            s.updateTerminalWakeLock(on);
+            if (on) s.publishTerminalSummary(false, null, "后台唤醒检查");
+        }
+        scheduleTerminalAlarm(ctx);
+    }
+
+    static void scheduleTerminalAlarm(Context ctx) {
+        try {
+            if (!Config.isControl(ctx)
+                    || !Config.terminalEnabled(ctx)) return;
+            AlarmManager am = (AlarmManager)
+                    ctx.getSystemService(ALARM_SERVICE);
+            if (am == null) return;
+            Intent i = new Intent(ctx, WatchdogReceiver.class);
+            i.setAction("com.familyguard.app.TERMINAL_TICK");
+            PendingIntent pi = PendingIntent.getBroadcast(ctx, 78, i,
+                    PendingIntent.FLAG_UPDATE_CURRENT
+                            | PendingIntent.FLAG_IMMUTABLE);
+            am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                    SystemClock.elapsedRealtime() + 15000L,
+                    pi);
+        } catch (Exception ignored) {}
+    }
+
+    /** Switching the terminal off clears the retained summary so the
+     *  broker does not keep showing the last state forever. */
+    static void clearTerminalRetained() {
+        final GuardService s = instance;
+        if (s == null) return;
+        new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    MqttClient tc = s.mqtt;
+                    if (tc != null && tc.isConnected()) {
+                        tc.publish(Config.terminalTopic(s), "", 1, true);
+                    }
+                } catch (Exception ignored) {}
+            }
+        }, "terminal-clear").start();
+    }
+
+    // ---------- 小终端指令接收 (v1.4.2, firmware v1.2) ----------
+    // The desk terminal can send exactly two commands back:
+    //   remind — pop the preset reminder text on one device
+    //   close  — close that device's current app (system apps refused)
+    // Transport: MQTT terminalTopic+"/cmd" AND LAN UDP broadcast
+    // 39132 with an "FGTERMCMD|" prefix; the terminal sends both
+    // copies, nonce dedupe makes execution exactly-once. Payload is
+    // AES-GCM under Kterm (terminalKey()), JSON:
+    //   {type:"terminal_cmd", action:"remind"|"close", targetId,
+    //    targetName, text, ts, nonce}
+    // Security tradeoff (deliberate): whoever holds Kterm — i.e.
+    // whoever physically has the terminal, or extracted its stored
+    // key — can issue these two commands without the main/operation
+    // password. That is the point of a desk terminal (one tap, no
+    // phone), and the blast radius is bounded: no blacklist/rules/
+    // password/patrol access, 小终端显示 must be on, commands
+    // expire in 2 minutes, nonces cannot replay, system apps cannot
+    // be closed, and every execution is written to 日志 + 操作日志
+    // (audit, synced to the family). Turning 小终端显示 off revokes
+    // the terminal immediately; changing the main password rotates
+    // Kterm and locks a lost terminal out for good.
+    /** Seen terminal-command nonces -> first-seen ms (memory only;
+     *  the 2-minute ts window bounds replay after a restart). */
+    private final java.util.Map<String, Long> terminalCmdNonces =
+            new HashMap<String, Long>();
+
+    /** LAN UDP listener for terminal commands; lives with startLan/
+     *  stopLan (generation-checked). Bind failure retries quietly —
+     *  the MQTT copy still delivers. */
+    private void terminalCmdLoop(int gen) {
+        byte[] buf = new byte[4096];
+        while (!destroyed && gen == lanGeneration) {
+            DatagramSocket sock = null;
+            try {
+                sock = new DatagramSocket(null);
+                sock.setReuseAddress(true);
+                sock.setBroadcast(true);
+                bindToWifi(sock);
+                sock.bind(new InetSocketAddress(TERMINAL_CMD_UDP_PORT));
+                sock.setSoTimeout(1000);
+                terminalCmdSocket = sock;
+                while (!destroyed && gen == lanGeneration) {
+                    try {
+                        DatagramPacket packet =
+                                new DatagramPacket(buf, buf.length);
+                        sock.receive(packet);
+                        String text = new String(packet.getData(), 0,
+                                packet.getLength(),
+                                StandardCharsets.UTF_8);
+                        if (text.startsWith("FGTERMCMD|")) {
+                            handleTerminalCmdPayload(
+                                    text.substring("FGTERMCMD|".length()),
+                                    "局域网");
+                        }
+                    } catch (java.net.SocketTimeoutException ignored) {
+                        // tick: re-check generation/destroyed
+                    }
+                }
+            } catch (Exception e) {
+                // Port taken / network down: wait, then rebind.
+                sleepQuiet(3000);
+            } finally {
+                if (terminalCmdSocket == sock) terminalCmdSocket = null;
+                if (sock != null) {
+                    try { sock.close(); } catch (Exception ignored) {}
+                }
+            }
+        }
+    }
+
+    /** Validate + execute one terminal command payload (base64
+     *  AES-GCM under Kterm). Invalid anything is dropped silently:
+     *  this topic/port is reachable by strangers on the public
+     *  broker/LAN, so garbage must not spam the log or trip the
+     *  comm-key anomaly limiter. */
+    private void handleTerminalCmdPayload(String payload, String via) {
+        try {
+            if (!Config.isControl(this)
+                    || !Config.terminalEnabled(this)) return;
+            if (payload == null || payload.length() == 0
+                    || payload.length() > 2048) return;
+            byte[] key = terminalKey();
+            if (key == null) return;
+            String json;
+            try {
+                json = Crypto.decryptFromBase64(key, payload.trim());
+            } catch (Exception e) {
+                return; // not ours / forged: silent drop
+            }
+            JSONObject obj = new JSONObject(json);
+            if (!"terminal_cmd".equals(obj.optString("type", ""))) return;
+            String action = obj.optString("action", "");
+            if ("summary_request".equals(action)) {
+                // Terminal just booted / reconnected: resend the
+                // current summary at once even if nothing changed,
+                // so it never waits for the heartbeat (v1.4.4).
+                publishTerminalSummary(true, null, "终端开机补发");
+                return;
+            }
+            if (!"remind".equals(action) && !"close".equals(action)) {
+                return;
+            }
+            long now = System.currentTimeMillis();
+            long ts = obj.optLong("ts", 0);
+            if (ts <= 0 || Math.abs(now - ts) > 2 * 60 * 1000L) return;
+            String nonce = obj.optString("nonce", "");
+            if (nonce.length() == 0 || nonce.length() > 64) return;
+            synchronized (terminalCmdNonces) {
+                // Prune outside the replay window, then check-and-add
+                // atomically: LAN + MQTT copies race on two threads.
+                java.util.Iterator<java.util.Map.Entry<String, Long>> it =
+                        terminalCmdNonces.entrySet().iterator();
+                while (it.hasNext()) {
+                    if (now - it.next().getValue().longValue()
+                            > 5 * 60 * 1000L) {
+                        it.remove();
+                    }
+                }
+                if (terminalCmdNonces.containsKey(nonce)) return;
+                if (terminalCmdNonces.size() > 512) return;
+                terminalCmdNonces.put(nonce, Long.valueOf(now));
+            }
+            String targetId = obj.optString("targetId", "");
+            if (targetId.length() == 0) return;
+            JSONObject devices;
+            try { devices = new JSONObject(Config.devicesJson(this)); }
+            catch (Exception e) { return; }
+            JSONObject entry = devices.optJSONObject(targetId);
+            if (entry == null
+                    || entry.optBoolean("role_switched", false)) {
+                return; // unknown / no longer a monitored device
+            }
+            // Trust the local registry name, not the payload's.
+            String deviceName = entry.optString("name", "设备");
+            JSONObject st = entry.optJSONObject("state");
+            if (st == null) st = new JSONObject();
+            if ("remind".equals(action)) {
+                String text = obj.optString("text", "").trim();
+                if (text.length() == 0) return;
+                String err = requestShowMessage(this, targetId,
+                        deviceName, text, Config.messageVibrate(this),
+                        Config.messageSound(this));
+                if (err != null) {
+                    appendLog("【" + deviceName
+                            + "】📟 小终端发提醒未发出：" + err);
+                    return;
+                }
+                appendLog("【" + deviceName + "】📟 小终端发提醒（"
+                        + via + "）：" + trunc(text, 60));
+                audit(this, "小终端发提醒 " + trunc(text, 60)
+                        + "（" + deviceName + "）");
+            } else { // close
+                String pkg = st.optString("pkg", "");
+                String label = st.optString("label", pkg);
+                // Recents reports the launcher/SystemUI pkg, so the
+                // essential check below refuses it too.
+                if (pkg.length() == 0
+                        || st.optBoolean("pkgProtected", false)
+                        || isKnownEssentialPackage(pkg)) {
+                    appendLog("【" + deviceName
+                            + "】📟 小终端关闭应用被拒绝："
+                            + (label.length() > 0 ? label : "当前无应用")
+                            + "（系统应用不能关闭）");
+                    return;
+                }
+                JSONObject cmd = new JSONObject();
+                cmd.put("action", "close_current");
+                cmd.put("targetDeviceId", targetId);
+                cmd.put("pkg", pkg);
+                cmd.put("ts", now);
+                sendCommand(this, cmd);
+                appendLog("【" + deviceName + "】📟 小终端关闭当前应用（"
+                        + via + "）：" + label);
+                audit(this, "小终端远程关闭 " + label
+                        + "（" + deviceName + "）");
+            }
+            broadcastUpdate();
+        } catch (Exception ignored) {}
+    }
+
+    private JSONObject terminalAlert(String kind, String deviceName,
+                                     String text) {
+        try {
+            JSONObject a = new JSONObject();
+            a.put("kind", kind);
+            a.put("deviceName", deviceName);
+            a.put("text", trunc(text, 60));
+            a.put("ts", System.currentTimeMillis());
+            return a;
+        } catch (Exception e) {
+            return null;
+        }
     }
 
     private void publishState(String type) {
@@ -8124,6 +9214,17 @@ public class GuardService extends Service {
                     endRestState();
                     publishAck("休息已提前结束");
                     publishState("state");
+                } else if ("screen_off".equals(action)) {
+                    // Freshness: a queued-offline screen-off must not
+                    // black the screen minutes later mid-use.
+                    long cmdTs = cmd.optLong("ts", 0);
+                    if (cmdTs > 0 && System.currentTimeMillis()
+                            - cmdTs > 60000L) {
+                        publishAck("息屏指令已过期，未执行");
+                    } else {
+                        handleScreenOffCommand(
+                                cmd.optString("mode", ""));
+                    }
                 } else if ("pomodoro_start".equals(action)) {
                     startPomodoro(cmd.optInt("focusMin", 25),
                             cmd.optInt("breakMin", 5));

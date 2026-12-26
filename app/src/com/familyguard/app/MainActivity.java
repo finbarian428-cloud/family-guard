@@ -175,6 +175,18 @@ public class MainActivity extends Activity {
     private boolean homeSwitchSuppress;
     private Button appCloseButton, appBlacklistButton;
     private TextView tvAppActionNote;
+    // v1.4.4: 远程息屏 button + status line on the 管控 page, kept
+    // so the label flips to 设备已息屏 when the ack/state arrives
+    // without rebuilding the page under the user.
+    private Button screenOffButton;
+    private TextView tvScreenOffStatus;
+    private Button[] screenOffModeButtons;
+    // v1.4.6 double-tap confirm: first tap arms, second executes;
+    // arm expires after 4s so a stale confirm cannot fire later.
+    private long screenOffArmedAt;
+    private String screenOffArmedDevice = "";
+    private long screenOffPendingUntil;
+    private TextView tvScreenOffCaption;
     private Button screenshotButton, shotPageButton, saveShotButton, deleteShotButton;
     private Button messageButton;
     private Button liveButton;
@@ -306,6 +318,8 @@ public class MainActivity extends Activity {
                 updateDashboard();
             } else if (PAGE_BLACKLIST.equals(currentPage)) {
                 updateBlacklistPage();
+            } else if (PAGE_RULES.equals(currentPage)) {
+                paintScreenOffButton();
             } else if (PAGE_LOG.equals(currentPage)) {
                 updateLogView();
             }
@@ -733,7 +747,8 @@ public class MainActivity extends Activity {
 
     private TextView caption(String s) {
         TextView tv = text(s, 13, C_TEXT2, false);
-        tv.setPadding(dp(4), dp(2), dp(4), dp(8));
+        tv.setLineSpacing(0, 1.35f);
+        tv.setPadding(0, dp(4), 0, dp(8));
         return tv;
     }
 
@@ -793,7 +808,7 @@ public class MainActivity extends Activity {
                 ((Switch) b).setTrackTintList(
                         new android.content.res.ColorStateList(
                                 states,
-                                new int[]{C_GREEN_SOFT, C_BORDER}));
+                                new int[]{C_GREEN_SOFT, Color.rgb(148, 163, 184)}));
             }
             if (b instanceof CheckBox) {
                 b.setButtonTintList(new android.content.res.ColorStateList(
@@ -1344,6 +1359,12 @@ public class MainActivity extends Activity {
             blHomeSwitch = studyHomeSwitch = null;
             appCloseButton = appBlacklistButton = null;
             tvAppActionNote = null;
+            screenOffButton = null;
+            tvScreenOffStatus = null;
+            screenOffModeButtons = null;
+            screenOffArmedAt = 0;
+            screenOffArmedDevice = "";
+            tvScreenOffCaption = null;
             deviceSelector = null;
             visibleList = null;
             blDeviceChips = null;
@@ -3891,24 +3912,117 @@ public class MainActivity extends Activity {
         }
     }
 
+    /** v1.4.4: reflect the selected device's screen state on the
+     *  远程息屏 button. Unknown state (no report yet) never claims
+     *  已息屏. The button stays tappable while 已息屏 so a stale
+     *  state can always re-send; the device acks 设备已经息屏. */
+    private void paintScreenOffButton() {
+        if (screenOffButton != null) {
+            JSONObject state = selectedState();
+            boolean off = state != null
+                    && !state.optBoolean("screen", true);
+            boolean armed = System.currentTimeMillis()
+                    - screenOffArmedAt < 4000 && screenOffArmedAt > 0
+                    && resolvedSelectedDeviceId()
+                            .equals(screenOffArmedDevice);
+            boolean pending = System.currentTimeMillis()
+                    < screenOffPendingUntil && !off;
+            // Red filled (白底不行，颜色红一点), white text.
+            // Armed confirm state is darker red + explicit label.
+            int bg = armed ? Color.rgb(153, 27, 27) : C_RED;
+            screenOffButton.setBackground(pressable(bg, 14, bg, 0));
+            screenOffButton.setTextColor(Color.WHITE);
+            screenOffButton.setText(armed ? "再点一次确认息屏"
+                    : pending ? "已发送，等待设备确认"
+                    : off ? "设备已息屏" : "远程息屏");
+            screenOffButton.setContentDescription(off
+                    ? "设备已息屏，再点两次可重新发送息屏指令"
+                    : armed ? "再点一次确认息屏"
+                    : "远程息屏，点两次确认，让设备黑屏锁屏");
+            if (tvScreenOffStatus != null) {
+                tvScreenOffStatus.setVisibility(
+                        off ? View.VISIBLE : View.GONE);
+            }
+        }
+        if (screenOffModeButtons != null) {
+            String[] modes = {Config.SCREEN_OFF_ADMIN,
+                    Config.SCREEN_OFF_GESTURE};
+            String[] labels = {"第三方锁屏", "系统双击锁屏"};
+            String cur = Config.screenOffMode(this,
+                    resolvedSelectedDeviceId());
+            for (int i = 0; i < 2; i++) {
+                Button b = screenOffModeButtons[i];
+                if (b == null) continue;
+                boolean sel = modes[i].equals(cur);
+                // No emoji/radio glyphs: they render at different
+                // sizes and made the two halves look mismatched
+                // (真机截图 v1.4.6). Selected = soft fill +
+                // primary outline + bold, same shape both sides.
+                b.setText(labels[i]);
+                b.setBackground(pressable(
+                        sel ? (nightMode ? C_SURFACE : C_CARD)
+                                : C_BG, 8,
+                        sel ? C_PRIMARY : C_BG, sel ? 1 : 0));
+                b.setElevation(sel ? dp(1) : 0);
+                b.setTextColor(sel ? C_PRIMARY : C_TEXT2);
+                b.setTypeface(sel ? Typeface.DEFAULT_BOLD
+                        : Typeface.DEFAULT);
+                b.setContentDescription("锁屏方式：" + labels[i]
+                        + (sel ? "，当前已选" : ""));
+            }
+            if (tvScreenOffCaption != null) {
+                tvScreenOffCaption.setText(
+                        Config.SCREEN_OFF_GESTURE.equals(cur)
+                        ? "点两下确认息屏，防误触，不用输密码。"
+                                + "会先回桌面再双击空白处（避开图标），"
+                                + "当前应用退到后台；解锁和自己双击"
+                                + "锁屏一样。被监控设备要先开“双击空白处"
+                                + "锁屏”并开启无障碍服务。"
+                        : "点两下确认息屏，防误触，不用输密码。"
+                                + "孩子按电源键还能再打开，这不是关机。"
+                                + "第三方锁屏下次解锁可能要输密码、"
+                                + "指纹/人脸用不了；介意的话选"
+                                + "系统双击锁屏。");
+            }
+        }
+    }
+
+    /** Title+switch on one row, explanation full-width below.
+     *  The switch gets a fixed 56dp slot with no padding: the
+     *  stock Switch measured wider than its track on some ROMs
+     *  and the track ran past the card edge, looking clipped
+     *  (真机截图 v1.4.6, 白名单模式 switch). */
     private LinearLayout switchLine(String title, String sub, boolean on,
                                     CompoundButton.OnCheckedChangeListener l) {
         LinearLayout line = new LinearLayout(this);
-        line.setOrientation(LinearLayout.HORIZONTAL);
-        line.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout texts = new LinearLayout(this);
-        texts.setOrientation(LinearLayout.VERTICAL);
-        texts.setLayoutParams(new LinearLayout.LayoutParams(
+        line.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout top = new LinearLayout(this);
+        top.setOrientation(LinearLayout.HORIZONTAL);
+        top.setGravity(Gravity.CENTER_VERTICAL);
+        TextView titleTv = text(title, 16, C_TEXT, true);
+        titleTv.setLayoutParams(new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        texts.addView(text(title, 16, C_TEXT, true));
-        texts.addView(text(sub, 13, C_TEXT2, false));
-        line.addView(texts);
+        top.addView(titleTv);
         Switch sw = new Switch(this);
         tintToggle(sw);
         sw.setChecked(on);
-        sw.setMinHeight(dp(52));
+        sw.setPadding(0, 0, 0, 0);
+        sw.setSwitchMinWidth(dp(48));
+        sw.setThumbTextPadding(0);
+        sw.setContentDescription(title + "开关");
+        LinearLayout.LayoutParams swLp = new LinearLayout.LayoutParams(
+                dp(56), dp(48));
+        swLp.setMargins(dp(12), 0, 0, 0);
+        sw.setLayoutParams(swLp);
         sw.setOnCheckedChangeListener(l);
-        line.addView(sw);
+        top.addView(sw);
+        line.addView(top);
+        if (sub != null && sub.length() > 0) {
+            TextView subTv = text(sub, 13, C_TEXT2, false);
+            subTv.setLineSpacing(0, 1.35f);
+            subTv.setPadding(0, dp(2), 0, dp(4));
+            line.addView(subTv);
+        }
         return line;
     }
 
@@ -3921,9 +4035,186 @@ public class MainActivity extends Activity {
         final JSONObject rules = Rules.get(this, deviceId);
         JSONObject state = selectedState();
 
+        LinearLayout screenOffCard = card();
+        // 远程息屏 (v1.4.5 top of 管控; v1.4.6 red button, double-tap
+        // confirm instead of operation PIN, lock-mode switch beside
+        // it — 单独功能方便按、不用操作密码点两下防误触、
+        // 第三方锁屏影响解锁所以要能选系统双击锁屏).
+        tvScreenOffStatus = text("🌙 设备已息屏", 15, C_TEXT2, true);
+        tvScreenOffStatus.setPadding(0, 0, 0, dp(8));
+        screenOffCard.addView(tvScreenOffStatus);
+        LinearLayout screenOffRow = new LinearLayout(this);
+        screenOffRow.setOrientation(LinearLayout.HORIZONTAL);
+        screenOffButton = compactActionButton("远程息屏",
+                C_RED, Color.WHITE, 1f);
+        screenOffButton.setMinHeight(dp(56));
+        // Flush with the segmented control and caption below:
+        // compactActionButton's 3dp margins made every row in
+        // this card start/end at a different x.
+        LinearLayout.LayoutParams soLp =
+                (LinearLayout.LayoutParams)
+                        screenOffButton.getLayoutParams();
+        soLp.setMargins(0, 0, 0, 0);
+        screenOffButton.setLayoutParams(soLp);
+        try {
+            screenOffButton
+                    .setAutoSizeTextTypeUniformWithConfiguration(
+                            12, 16, 1,
+                            android.util.TypedValue
+                                    .COMPLEX_UNIT_SP);
+        } catch (Exception ignored) {}
+        screenOffButton.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                // Old controlled ends silently ignore screen_off;
+                // say so up front instead of pretending it sent.
+                JSONObject st = selectedState();
+                int vc = st == null ? 0
+                        : st.optInt("appVersionCode", 0);
+                if (vc > 0 && vc < 68) {
+                    toast("被监控端是旧版，请先更新到 v1.4.4");
+                    return;
+                }
+                if (Config.SCREEN_OFF_GESTURE.equals(
+                        Config.screenOffMode(MainActivity.this,
+                                resolvedSelectedDeviceId()))) {
+                    long stateTs = st == null ? 0
+                            : st.optLong("ts", 0);
+                    if (vc < 70) {
+                        toast(vc == 0
+                                ? "还没收到设备状态，"
+                                        + "等设备上报后再试"
+                                : "系统双击锁屏需要被监控端"
+                                        + "更新到 v1.4.6");
+                        return;
+                    }
+                    if (stateTs > 0 && System.currentTimeMillis()
+                            - stateTs > 120000L) {
+                        toast("设备状态太旧，等设备上报后再试");
+                        return;
+                    }
+                }
+                if (System.currentTimeMillis()
+                        < screenOffPendingUntil) {
+                    toast("息屏指令已发送，等待设备确认");
+                    return;
+                }
+                long now = System.currentTimeMillis();
+                if (screenOffArmedAt == 0
+                        || now - screenOffArmedAt >= 4000
+                        || !resolvedSelectedDeviceId()
+                                .equals(screenOffArmedDevice)) {
+                    // First tap only arms the confirm state,
+                    // bound to this device.
+                    screenOffArmedAt = now;
+                    screenOffArmedDevice =
+                            resolvedSelectedDeviceId();
+                    paintScreenOffButton();
+                    handler.postDelayed(new Runnable() {
+                        @Override public void run() {
+                            if (System.currentTimeMillis()
+                                    - screenOffArmedAt >= 4000) {
+                                screenOffArmedAt = 0;
+                                paintScreenOffButton();
+                            }
+                        }
+                    }, 4100);
+                    return;
+                }
+                screenOffArmedAt = 0;
+                screenOffArmedDevice = "";
+                screenOffPendingUntil = now + 8000;
+                paintScreenOffButton();
+                handler.postDelayed(new Runnable() {
+                    @Override public void run() {
+                        paintScreenOffButton();
+                    }
+                }, 8100);
+                try {
+                    JSONObject cmd = new JSONObject();
+                    cmd.put("action", "screen_off");
+                    cmd.put("mode", Config.screenOffMode(
+                            MainActivity.this,
+                            resolvedSelectedDeviceId()));
+                    sendTargetCommand(cmd);
+                    GuardService.audit(MainActivity.this,
+                            "远程息屏（"
+                                    + selectedDeviceName() + "）");
+                    toast("已发送息屏指令");
+                } catch (Exception ignored) {}
+            }
+        });
+        screenOffRow.addView(screenOffButton);
+        screenOffCard.addView(screenOffRow);
+        // Lock-mode segmented switch, saved on this monitoring
+        // device and sent with the command.
+        LinearLayout modeSeg = new LinearLayout(this);
+        modeSeg.setOrientation(LinearLayout.HORIZONTAL);
+        modeSeg.setBackground(rounded(C_BG, 12, C_BORDER, 1));
+        modeSeg.setPadding(dp(3), dp(3), dp(3), dp(3));
+        LinearLayout.LayoutParams modeLp =
+                new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT);
+        // Secondary control: inset + shorter than the red
+        // primary button above it (级别不该同级).
+        modeLp.setMargins(dp(24), dp(8), dp(24), 0);
+        modeSeg.setLayoutParams(modeLp);
+        final String[] soModes = {Config.SCREEN_OFF_ADMIN,
+                Config.SCREEN_OFF_GESTURE};
+        final String[] soLabels = {"第三方锁屏", "系统双击锁屏"};
+        screenOffModeButtons = new Button[2];
+        for (int i = 0; i < 2; i++) {
+            final String mode = soModes[i];
+            Button b = new Button(this);
+            b.setText(soLabels[i]);
+            b.setTextSize(12);
+            b.setAllCaps(false);
+            b.setMinHeight(dp(40));
+            b.setMinWidth(0);
+            b.setMinimumWidth(0);
+            b.setGravity(Gravity.CENTER);
+            b.setSingleLine(true);
+            b.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            try {
+                b.setAutoSizeTextTypeUniformWithConfiguration(
+                        10, 12, 1,
+                        android.util.TypedValue.COMPLEX_UNIT_SP);
+            } catch (Exception ignored) {}
+            b.setPadding(dp(8), 0, dp(8), 0);
+            // Exactly equal halves: 0 width + weight 1 each,
+            // one 4dp centre gap, 4dp container padding outside.
+            LinearLayout.LayoutParams blp =
+                    new LinearLayout.LayoutParams(0, dp(40), 1f);
+            blp.setMargins(i == 0 ? 0 : dp(2), 0,
+                    i == 0 ? dp(2) : 0, 0);
+            b.setLayoutParams(blp);
+            b.setContentDescription("锁屏方式：" + soLabels[i]);
+            b.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) {
+                    Config.setScreenOffMode(MainActivity.this,
+                            resolvedSelectedDeviceId(), mode);
+                    screenOffArmedAt = 0;
+                    screenOffArmedDevice = "";
+                    paintScreenOffButton();
+                    toast(Config.SCREEN_OFF_GESTURE.equals(mode)
+                            ? "已选系统双击锁屏（需平板开"
+                                    + "“双击空白处锁屏”）"
+                            : "已选第三方锁屏");
+                }
+            });
+            screenOffModeButtons[i] = b;
+            modeSeg.addView(b);
+        }
+        screenOffCard.addView(modeSeg);
+        tvScreenOffCaption = caption("");
+        tvScreenOffCaption.setPadding(0, dp(8), 0, 0);
+        screenOffCard.addView(tvScreenOffCaption);
+        paintScreenOffButton();
+        ll.addView(screenOffCard);
+
         // 白名单模式
         LinearLayout study = card();
-        study.addView(switchLine("📚 白名单模式",
+        study.addView(switchLine("白名单模式",
                 "打开后只能使用白名单APP，其他打开就退回桌面",
                 rules.optBoolean("studyOn", false),
                 new CompoundButton.OnCheckedChangeListener() {
@@ -4048,7 +4339,7 @@ public class MainActivity extends Activity {
             }
         });
         misc.addView(watchBtn);
-        misc.addView(switchLine("🌙 使用时段",
+        misc.addView(switchLine("使用时段",
                 rules.optBoolean("windowOn", false)
                         ? "已开启：" + rules.optString("windowStart", "07:00")
                                 + "–" + rules.optString("windowEnd", "21:30")
@@ -4317,6 +4608,13 @@ public class MainActivity extends Activity {
         toggleRow.addView(toggleLabel);
         Switch sysSwitch = new Switch(this);
         tintToggle(sysSwitch);
+        sysSwitch.setPadding(0, 0, 0, 0);
+        sysSwitch.setSwitchMinWidth(dp(48));
+        sysSwitch.setThumbTextPadding(0);
+        LinearLayout.LayoutParams sysSwLp =
+                new LinearLayout.LayoutParams(dp(56), dp(48));
+        sysSwLp.setMargins(dp(12), 0, 0, 0);
+        sysSwitch.setLayoutParams(sysSwLp);
         sysSwitch.setChecked(showSystem);
         sysSwitch.setContentDescription("显示系统应用");
         sysSwitch.setOnCheckedChangeListener(
@@ -5219,6 +5517,57 @@ public class MainActivity extends Activity {
                         next.run();
                     }
                 });
+    }
+
+    /** 查看家庭码 (v1.4.1): main password first, then show the
+     *  stored family code with one-tap copy (terminal provisioning /
+     *  pairing). Old installs that never stored it go through the
+     *  ensureFamilyCode backfill-verify flow first. */
+    private void showFamilyCode() {
+        askPassword(new Runnable() {
+            @Override public void run() {
+                ensureFamilyCode(new Runnable() {
+                    @Override public void run() {
+                        final String fc = Config.familyCode(
+                                MainActivity.this);
+                        LinearLayout box = new LinearLayout(
+                                MainActivity.this);
+                        box.setOrientation(LinearLayout.VERTICAL);
+                        box.setPadding(dp(20), dp(8), dp(20), 0);
+                        TextView tv = text(fc, 22, C_TEXT, true);
+                        tv.setTextIsSelectable(true);
+                        box.addView(tv);
+                        box.addView(caption("给小终端配网或新设备"
+                                + "配对时填这个家庭码，主密码填"
+                                + "当初设置的那个。不要发给外人。"));
+                        showStyled(new AlertDialog.Builder(
+                                MainActivity.this)
+                                .setTitle("家庭码")
+                                .setView(dialogScroll(box))
+                                .setPositiveButton("复制家庭码",
+                                        new DialogInterface
+                                                .OnClickListener() {
+                                            @Override public void onClick(
+                                                    DialogInterface d,
+                                                    int w) {
+                                                ClipboardManager cm =
+                                                        (ClipboardManager)
+                                                        getSystemService(
+                                                                Context.CLIPBOARD_SERVICE);
+                                                if (cm != null) {
+                                                    cm.setPrimaryClip(
+                                                            ClipData.newPlainText(
+                                                                    "家庭码", fc));
+                                                    toast("家庭码已复制");
+                                                }
+                                            }
+                                        })
+                                .setNegativeButton("关闭", null)
+                                .create(), C_PRIMARY);
+                    }
+                });
+            }
+        });
     }
 
     private void exportBackupFlow() {
@@ -9503,6 +9852,14 @@ public class MainActivity extends Activity {
                     }));
             gPw.addView(divider());
         }
+        gPw.addView(settingRow("👁", "查看家庭码",
+                "给小终端配网或新设备配对时填（需输主密码，可复制）", false,
+                new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        showFamilyCode();
+                    }
+                }));
+        gPw.addView(divider());
         gPw.addView(settingRow("🔄", "重新设置家庭码 / 密码",
                 "所有设备必须填一致，改完要逐台同步（需输当前密码）", false,
                 new View.OnClickListener() {
@@ -9582,6 +9939,63 @@ public class MainActivity extends Activity {
                             toast(on ? "离线报警已开启" : "离线报警已关闭（日志仍记录）");
                         }
                     }));
+            g2.addView(divider());
+            g2.addView(switchRow("📟", "小终端显示",
+                    "把设备状态摘要加密发给桌面小终端显示，黑名单拦截时终端响铃（不发截图）；终端上也能发提醒、关闭当前应用。只在一台监控手机打开",
+                    "已关闭：小终端收不到状态，也不能发提醒/关闭应用。打开后按提示给终端配网。只在一台监控手机打开",
+                    Config.terminalEnabled(this),
+                    new CompoundButton.OnCheckedChangeListener() {
+                        @Override public void onCheckedChanged(CompoundButton b, boolean on) {
+                            Config.setTerminalEnabled(MainActivity.this, on);
+                            if (on) {
+                                GuardService.requestTerminalPublish();
+                                showStyled(new AlertDialog.Builder(
+                                        MainActivity.this)
+                                    .setTitle("给小终端配网")
+                                    .setMessage("1. 终端开机显示“请配网”后，"
+                                        + "手机连热点 XuebanTerminal\n"
+                                        + "2. 浏览器打开 192.168.4.1\n"
+                                        + "3. 填家里 WiFi、家庭码和主密码，保存\n\n"
+                                        + "只在一台监控手机打开这个开关，"
+                                        + "两台都开终端会来回跳。")
+                                    .setPositiveButton("知道了", null)
+                                    .create(), C_PRIMARY);
+                            } else {
+                                GuardService.clearTerminalRetained();
+                                toast("小终端显示已关闭");
+                            }
+                        }
+                    }));
+            if (Config.terminalEnabled(this)) {
+                g2.addView(divider());
+                g2.addView(settingRow("📟", "小终端发送状态",
+                        GuardService.terminalDiagText()
+                                + (ignoringBattery() ? ""
+                                    : "。⚠ 电池未设为不限制，手机后台可能被系统冻结导致终端数据旧，点此设置"),
+                        false,
+                        new View.OnClickListener() {
+                            @Override public void onClick(View v) {
+                                if (!ignoringBattery()) {
+                                    try {
+                                        Intent i = new Intent(Settings
+                                                .ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
+                                        i.setData(Uri.parse("package:"
+                                                + getPackageName()));
+                                        startActivity(i);
+                                    } catch (Exception e) {
+                                        openSettings(new Intent(Settings
+                                                .ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+                                    }
+                                    toast("选“允许”后，再到系统设置→应用→学伴守护→省电策略选“无限制”、打开自启动");
+                                } else {
+                                    GuardService.requestTerminalPublish();
+                                    toast("已立即发送一次，稍等几秒看终端");
+                                    showHome();
+                                    selectPage(PAGE_SETTINGS);
+                                }
+                            }
+                        }));
+            }
             g2.addView(divider());
             g2.addView(settingRow("📸", "截图保留",
                     Config.screenshotRetentionLabel(this)
@@ -10452,6 +10866,7 @@ public class MainActivity extends Activity {
                 + "• 常用应用：黑名单页和白名单选择里，常用应用排在最前（置顶、最近勾选过的、已在名单里的），长按应用可置顶/取消置顶，不用每次翻全部列表。\n"
                 + "• 应用限时/使用时段：每天和单次上限、可用时间段，孩子可申请延时、你批准。\n"
                 + "• 远程休息/番茄钟：全屏休息倒计时；番茄钟有倒计时小窗，孩子也能自己开始。\n"
+                + "• 远程息屏：管控页最上面红色按钮点两下确认，孩子设备立刻黑屏锁屏；旁边可选第三方锁屏或系统双击锁屏（回桌面双击空白处，解锁和平时一样，需平板开“双击空白处锁屏”）；孩子按电源键还能再打开，不是关机。\n"
                 + "• 每日简报：今日各应用用量、拦截次数、最近7天趋势，可每晚推送汇总。\n"
                 + "• 关注与新装提醒：关注的应用一打开就通知，新装应用立刻通知。\n"
                 + "• 安全：主密码+操作密码、防卸载、操作日志、配置加密备份、扫码加入家庭。\n"
@@ -10626,6 +11041,13 @@ public class MainActivity extends Activity {
                 + "设备新装应用也会立刻通知。\n"
                 + "• 远程休息：让设备全屏显示休息倒计时 5/10/20 分钟，"
                 + "期间用不了其他应用；可提前结束，设备上家长输密码也能结束。\n"
+                + "• 远程息屏：管控页最上面红色按钮点两下确认，"
+                + "设备立刻黑屏锁屏，按钮会变成“设备已息屏”，不用输密码；"
+                + "孩子按电源键还能再打开，不是关机。"
+                + "按钮下可选锁屏方式：第三方锁屏（下次解锁可能要输密码）"
+                + "或系统双击锁屏（回桌面双击空白处、避开图标，"
+                + "解锁和平时一样，需平板开“双击空白处锁屏”"
+                + "并开启无障碍服务）。\n"
                 + "• 番茄钟：专注+休息循环（如25+5），专注时设备上有可拖动的倒计时小窗，点开可收起、提前停止要家长输密码；休息阶段是全屏休息页。孩子也能在被监控端首页自己选时长开始，不用输密码。监控端设备标签会显示番茄钟状态。");
         helpSection(ll, "今日用量与每日简报",
                 "设备在本地统计每个应用的可见使用时长，随状态上报。"
@@ -10795,6 +11217,14 @@ public class MainActivity extends Activity {
                 + "正式版之后的变化记录在这里。");
         ll.addView(intro);
         String[][] entries = {
+            {"v1.4.7", "管控页界面整理：锁屏方式两个选项左右等宽、选中样子统一，白名单等开关不再贴着卡片边缘，说明文字行距更舒展。只需更新监控端，被监控端不用更新。"},
+            {"v1.4.6", "远程息屏改成红色大按钮，点两下确认防误触，不用再输操作密码。按钮下可选择锁屏方式：第三方锁屏，或系统双击锁屏（自动回桌面、双击空白处避开图标，解锁和平时一样，需要平板先打开“双击空白处锁屏”）。小终端同步更快：孩子关掉应用回桌面，终端能更快跟上。红色按钮、点两下确认、终端提速只更新监控端即可；系统双击锁屏和回桌面同步需要被监控端也更新到这一版。"},
+            {"v1.4.5", "远程息屏移到管控页最上面，单独一个大按钮，不用再翻到休息与专注里找。小终端推送更快：手机一收到设备状态变化就立刻发给终端，设置里的小终端发送状态能看到上次发送的触发原因和最近收到设备状态的时间，终端慢时能分清是手机没收到还是没发出去。只需更新监控端，被监控端不用更新（远程息屏本身仍需被监控端在 v1.4.4 以上）。"},
+            {"v1.4.4", "新增远程息屏：管控页“休息与专注”里点“远程息屏”，孩子设备立刻黑屏锁屏，不用走到跟前按电源键。设备已经息屏时按钮会显示“设备已息屏”。孩子按电源键还能再打开，这不是关机。监控端和被监控端都要更新到这一版才能用。小终端推送改为状态变化才发、没变化每30秒发一次保底，终端开机不用等；设置里能看到小终端发送状态，后台被系统冻结时有提示。"},
+            {"v1.4.3", "小终端显示更可靠：只要开关开着，监控端就持续把最新状态发给小终端，终端随时开机都能很快收到，不用再把开关关掉重开。只需更新监控端，被监控端不用更新。"},
+            {"v1.4.2", "小终端升级：终端详情页新增今日用量（今日总时长、用量前三的应用、今日拦截次数）和番茄钟状态；终端上可直接发提醒、关闭孩子当前应用（关闭前要在终端上再点一次确认，系统应用不能关），每次执行都记在日志和操作日志里。只需更新监控端，被监控端不用更新。"},
+            {"v1.4.1", "设置→密码与恢复新增“查看家庭码”：输主密码后显示当初设置的家庭码并可一键复制，给小终端配网或新设备配对时不用再凭记忆填。只需更新监控端，被监控端不用更新。"},
+            {"v1.4.0", "新增桌面小终端：监控端设置里打开“小终端显示”后，设备状态摘要（正在用什么、用了多久、电量、黑/白名单状态）加密发给桌面小终端大字显示，黑名单拦截时终端响铃提醒，不用一直占着手机看。摘要不含截图。只需更新监控端，被监控端不用更新。"},
             {"v1.3.0", "实时画面正式可用：静默模式无弹窗约每秒一帧，高清模式共享整个屏幕、画面流畅，切换应用也能连续看到。观看时新增“横屏满屏”按钮，横过来满屏看，满屏时点画面可隐藏控制条。黑/白名单常用应用排在最前，长按可置顶。桌面、系统界面（音量/通知）、输入法、电话等系统必需组件始终允许，不用选。界面文案为各品牌安卓通用说法。监控端更新即可用横屏满屏，被监控端不用更新。"},
             {"v1.2.5", "高清实时画面直接共享整个屏幕：新系统之前会让孩子选一个应用共享，选完就只能看那个应用，切换应用就看不到了。这一版系统确认改为整个屏幕，点允许后孩子切换任何应用、回桌面都能连续看到，不用再选应用。设备上的确认卡也简化为只有一个“知道了”按钮，点完直接进系统确认。被监控设备更新这一版即可生效，监控端不用更新也能看。"},
             {"v1.2.4", "修复高清实时画面在被监控设备上不弹录屏确认的问题：后台直接拉起确认框会被很多系统静默拦截，全屏通知在新系统上默认也没权限。这一版改为先在设备上弹出确认卡（和发提醒一样的悬浮卡），点“允许共享屏幕”后再弹系统录屏确认；全屏通知同时发送作息屏/锁屏兜底。监控端能看到设备确认到哪一步（已弹出/已点允许/未允许/失败原因），局域网诊断里也新增高清确认阶段和权限状态。被监控端权限向导新增第 6 步“全屏通知”。被监控设备必须更新这一版高清确认才会弹出，监控端更新后能看到确认阶段。"},

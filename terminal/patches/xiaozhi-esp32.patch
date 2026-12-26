@@ -1,0 +1,196 @@
+diff --git a/main/CMakeLists.txt b/main/CMakeLists.txt
+index 2e46a3d1..4f27b4dd 100644
+--- a/main/CMakeLists.txt
++++ b/main/CMakeLists.txt
+@@ -42,6 +42,7 @@ set(SOURCES "audio/audio_codec.cc"
+             "settings.cc"
+             "device_state_machine.cc"
+             "assets.cc"
++            "xueban/xueban.cc"
+             "main.cc"
+             )
+ 
+@@ -1262,6 +1263,10 @@ idf_component_register(SRCS ${SOURCES}
+                         bt
+                         fatfs
+                         xiaozhi-fonts
++                        mqtt
++                        lwip
++                        nvs_flash
++                        esp_timer
+                         ${MAIN_PRIV_REQUIRES_EXTRA}
+                     )
+ 
+diff --git a/main/boards/common/portal_settings.cc b/main/boards/common/portal_settings.cc
+index ca2562fb..ae8ca33b 100644
+--- a/main/boards/common/portal_settings.cc
++++ b/main/boards/common/portal_settings.cc
+@@ -4,6 +4,7 @@
+ #include "mcp_tools.h"
+ #include "ota.h"
+ #include "settings.h"
++#include "xueban/xueban.h"
+ 
+ #include <nvs.h>
+ 
+@@ -655,9 +656,44 @@ wifi_config::Group FirecrawlGroup() {
+ 
+ }  // namespace
+ 
++wifi_config::Group XuebanGroup() {
++    using namespace wifi_config;
++    return {.id = "xueban",
++            .title = "学伴守护",
++            .help = "填学伴守护的家庭码和主密码（手机 App 设置→密码与恢复→查看家庭码）。"
++                    "主密码只用来算加密钥匙，不保存原文。已配好可留空。",
++            .fields = {{.id = "fcode", .label = "家庭码", .max_length = 64},
++                       {.id = "mpass", .label = "主密码", .max_length = 128}},
++            .load =
++                [] {
++                    return Values{{"fcode", std::string("")},
++                                  {"mpass", std::string("")}};
++                },
++            .save =
++                [](const Values& values) -> SaveResult {
++                    auto f = values.find("fcode");
++                    auto m = values.find("mpass");
++                    std::string fcode =
++                        f != values.end() ? std::get<std::string>(f->second) : "";
++                    std::string mpass =
++                        m != values.end() ? std::get<std::string>(m->second) : "";
++                    if (fcode.empty() && mpass.empty()) {
++                        return {};
++                    }
++                    if (fcode.empty() || mpass.empty()) {
++                        return {"fcode", "家庭码和主密码要一起填，或都留空。", ""};
++                    }
++                    if (!XuebanSetFamilyCode(fcode.c_str(), mpass.c_str())) {
++                        return {"fcode", "保存失败，请重试。", ""};
++                    }
++                    return {};
++                }};
++}
++
+ std::vector<wifi_config::Group> MakeXiaozhiPortalSettings() {
+     std::vector<wifi_config::Group> groups;
+-    groups.reserve(4);
++    groups.reserve(5);
++    groups.push_back(XuebanGroup());
+     groups.push_back(OtaGroup());
+     groups.push_back(SleepGroup());
+     groups.push_back(TavilyGroup());
+diff --git a/main/boards/waveshare/esp32-s3-touch-lcd-3.5/config.h b/main/boards/waveshare/esp32-s3-touch-lcd-3.5/config.h
+index 78529040..71869791 100644
+--- a/main/boards/waveshare/esp32-s3-touch-lcd-3.5/config.h
++++ b/main/boards/waveshare/esp32-s3-touch-lcd-3.5/config.h
+@@ -33,11 +33,14 @@
+ 
+ 
+ 
+-#define DISPLAY_WIDTH           480
+-#define DISPLAY_HEIGHT          320
+-#define DISPLAY_MIRROR_X        false
++// 竖屏 320x480：Guo 的板子竖装（USB 在下短边），外壳按竖屏打印。
++// 屏原生 320x480，原上游配置用 SWAP_XY=true 转成横屏 480x320 使用，
++// 导致竖装时整幅画面侧转 90°。这里改回竖屏，与 lcdwiki-es3c35p 同类板一致。
++#define DISPLAY_WIDTH           320
++#define DISPLAY_HEIGHT          480
++#define DISPLAY_MIRROR_X        true
+ #define DISPLAY_MIRROR_Y        false
+-#define DISPLAY_SWAP_XY         true
++#define DISPLAY_SWAP_XY         false
+ #define DISPLAY_RGB_ORDER       LCD_RGB_ELEMENT_ORDER_BGR
+ #define DISPLAY_INVERT_COLOR    true
+ 
+diff --git a/main/boards/waveshare/esp32-s3-touch-lcd-3.5/esp32-s3-touch-lcd-3.5.cc b/main/boards/waveshare/esp32-s3-touch-lcd-3.5/esp32-s3-touch-lcd-3.5.cc
+index cec4ef46..c8a13fc9 100644
+--- a/main/boards/waveshare/esp32-s3-touch-lcd-3.5/esp32-s3-touch-lcd-3.5.cc
++++ b/main/boards/waveshare/esp32-s3-touch-lcd-3.5/esp32-s3-touch-lcd-3.5.cc
+@@ -109,6 +109,10 @@ private:
+     EspVideo* camera_;
+ 
+     void InitializePowerSaveTimer() {
++        // 学伴守护终端是桌面常驻显示器：不启用自动变暗(60s)和 PMIC 断电(300s)。
++        // 上游的 PowerSaveTimer(-1, 60, 300) 本来是电池场景用的，但初始化时无条件
++        // SetEnabled(true)，插着电脑 USB 只要没被识别成「充电」就照样 1 分钟变暗、
++        // 5 分钟直接 pmic_->PowerOff() 断整机电源。这里保留对象但永不启用。
+         power_save_timer_ = new PowerSaveTimer(-1, 60, 300);
+         power_save_timer_->OnEnterSleepMode([this]() {
+             GetDisplay()->SetPowerSaveMode(true);
+@@ -121,7 +125,7 @@ private:
+         power_save_timer_->OnShutdownRequest([this]() {
+             pmic_->PowerOff();
+         });
+-        power_save_timer_->SetEnabled(true);
++        // 注意：这里不再调用 SetEnabled(true)，GetBatteryLevel 里也不再按放电状态启用。
+     }
+ 
+     void InitializeI2c() {
+@@ -230,9 +234,14 @@ private:
+                 .interrupt = 0,
+             },
+             .flags = {
+-                .swap_xy = 1,
+-                .mirror_x = 1,
+-                .mirror_y = 1,
++                // FT6336 原始坐标直接就是竖屏 320x480 的屏幕坐标：
++                // v1.2（Arduino TFT_eSPI，rotation 0）就是拿裸坐标直接用，
++                // 实机点击正常。所以这里不做 swap、不做镜像。
++                // （之前写成 mirror_y = !DISPLAY_MIRROR_Y 会把上下翻转，
++                //  点底部按钮被映射到顶部 → 点了没反应。）
++                .swap_xy = false,
++                .mirror_x = false,
++                .mirror_y = false,
+             },
+         };
+         esp_lcd_panel_io_handle_t tp_io_handle = NULL;
+@@ -359,13 +368,10 @@ public:
+         return &backlight;
+     }
+     virtual bool GetBatteryLevel(int &level, bool& charging, bool& discharging) override {
+-        static bool last_discharging = false;
++        // 不再按「放电中」启用省电定时器：插电脑 USB 时经常识别不到充电，
++        // 那会把桌面常驻终端当成电池设备，闲置几分钟就自动变暗/断电。
+         charging = pmic_->IsCharging();
+         discharging = pmic_->IsDischarging();
+-        if (discharging != last_discharging) {
+-            power_save_timer_->SetEnabled(discharging);
+-            last_discharging = discharging;
+-        }
+ 
+         level = pmic_->GetBatteryLevel();
+         return true;
+diff --git a/main/display/lcd_display.cc b/main/display/lcd_display.cc
+index 7be9bad0..daa701f6 100644
+--- a/main/display/lcd_display.cc
++++ b/main/display/lcd_display.cc
+@@ -164,6 +164,10 @@ SpiLcdDisplay::SpiLcdDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_h
+     ESP_LOGI(TAG, "Initialize LVGL port");
+     lvgl_port_cfg_t port_cfg = ESP_LVGL_PORT_INIT_CONFIG();
+     port_cfg.task_priority = 1;
++    // 学伴页刷新（RefreshUi + FitText + LVGL 文本测量/绘制）在 LVGL 任务里跑，
++    // 默认 7168 字节栈会溢出把相邻 TCB 写坏（崩溃点 vTaskSwitchContext 读
++    // pxCurrentTCB->pxStack 为 0）。加到 12288 留余量。
++    port_cfg.task_stack = 12288;
+ #if CONFIG_SOC_CPU_CORES_NUM > 1
+     port_cfg.task_affinity = 1;
+ #endif
+diff --git a/main/main.cc b/main/main.cc
+index f7e8bc3b..1bc5904f 100755
+--- a/main/main.cc
++++ b/main/main.cc
+@@ -8,6 +8,7 @@
+ #include <freertos/task.h>
+ 
+ #include "application.h"
++#include "xueban/xueban.h"
+ 
+ #define TAG "main"
+ 
+@@ -25,5 +26,6 @@ extern "C" void app_main(void)
+     // Initialize and run the application
+     auto& app = Application::GetInstance();
+     app.Initialize();
++    XuebanInit();
+     app.Run();  // This function runs the main event loop and never returns
+ }

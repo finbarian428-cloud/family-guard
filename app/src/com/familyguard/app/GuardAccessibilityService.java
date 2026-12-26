@@ -13,6 +13,7 @@ import android.media.AudioManager;
 import android.media.Ringtone;
 import android.media.RingtoneManager;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.VibrationEffect;
@@ -1769,6 +1770,234 @@ public class GuardAccessibilityService extends AccessibilityService {
         } catch (Exception e) {
             return false;
         }
+    }
+
+    /** Remote screen-off fallback (v1.4.4): GLOBAL_ACTION_LOCK_SCREEN
+     *  exists from API 28; minSdk is 26, so older systems report
+     *  false and the caller relies on device-admin lockNow(). The
+     *  return value only means the action was dispatched — the
+     *  caller verifies the screen really went dark. */
+    static boolean lockScreen() {
+        if (Build.VERSION.SDK_INT < 28) return false;
+        GuardAccessibilityService s = instance;
+        if (s == null) return false;
+        try {
+            return s.performGlobalAction(GLOBAL_ACTION_LOCK_SCREEN);
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /** 系统双击锁屏 (v1.4.6): go HOME, wait until the desktop is
+     *  really foreground and stable, then double-tap a BLANK area
+     *  of it — 双击桌面空白处锁屏，点到图标就锁不了（还会把
+     *  应用打开）。The blank point is chosen from the launcher's
+     *  own accessibility tree plus every floating/PiP window,
+     *  scored by clearance from icon/widget bounds. If the
+     *  desktop never settles or no point is safely clear, nothing
+     *  is tapped (onDone(false)) — a stray tap on an icon is
+     *  worse than not locking. Needs the tablet's own
+     *  双击空白处锁屏 setting enabled; without it the double tap
+     *  does nothing and the caller's verify step reports failure. */
+    interface LockGestureCallback { void done(boolean dispatched); }
+
+    static void doubleTapDesktopBlank(final LockGestureCallback cb) {
+        final GuardAccessibilityService s = instance;
+        if (s == null) { if (cb != null) cb.done(false); return; }
+        s.performGlobalAction(GLOBAL_ACTION_HOME);
+        final Handler h = new Handler(Looper.getMainLooper());
+        final long deadline = System.currentTimeMillis() + 2800;
+        final int[] stableSamples = {0};
+        final Runnable[] step = new Runnable[1];
+        step[0] = new Runnable() {
+            @Override public void run() {
+                if (!s.desktopForeground()) {
+                    stableSamples[0] = 0;
+                    if (System.currentTimeMillis() < deadline) {
+                        h.postDelayed(step[0], 300);
+                    } else if (cb != null) {
+                        cb.done(false);
+                    }
+                    return;
+                }
+                // Two stable desktop samples 300ms apart: rotation /
+                // home animation / folder closing must be over.
+                if (++stableSamples[0] < 2) {
+                    h.postDelayed(step[0], 300);
+                    return;
+                }
+                float[] pt = s.findDesktopBlankPoint();
+                if (pt == null) {
+                    if (cb != null) cb.done(false);
+                    return;
+                }
+                Path p1 = new Path();
+                p1.moveTo(pt[0], pt[1]);
+                Path p2 = new Path();
+                p2.moveTo(pt[0], pt[1]);
+                try {
+                    GestureDescription.Builder b =
+                            new GestureDescription.Builder();
+                    b.addStroke(new GestureDescription.StrokeDescription(
+                            p1, 0, 60));
+                    b.addStroke(new GestureDescription.StrokeDescription(
+                            p2, 220, 60));
+                    boolean ok = s.dispatchGesture(b.build(),
+                            new GestureResultCallback() {
+                                @Override public void onCompleted(
+                                        GestureDescription g) {
+                                    if (cb != null) cb.done(true);
+                                }
+                                @Override public void onCancelled(
+                                        GestureDescription g) {
+                                    if (cb != null) cb.done(false);
+                                }
+                            }, null);
+                    if (!ok && cb != null) cb.done(false);
+                } catch (Exception e) {
+                    if (cb != null) cb.done(false);
+                }
+            }
+        };
+        h.postDelayed(step[0], 700);
+    }
+
+    private boolean desktopForeground() {
+        try {
+            AccessibilityNodeInfo root = getRootInActiveWindow();
+            if (root == null) return false;
+            CharSequence pkg = root.getPackageName();
+            root.recycle();
+            if (pkg == null) return false;
+            String p = pkg.toString();
+            return p.equals(homePackageName())
+                    || p.contains("launcher")
+                    || p.endsWith(".home");
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private String cachedHomePkg = "";
+
+    private String homePackageName() {
+        if (cachedHomePkg.length() > 0) return cachedHomePkg;
+        try {
+            Intent home = new Intent(Intent.ACTION_MAIN);
+            home.addCategory(Intent.CATEGORY_HOME);
+            android.content.pm.ResolveInfo ri = getPackageManager()
+                    .resolveActivity(home,
+                            android.content.pm.PackageManager
+                                    .MATCH_DEFAULT_ONLY);
+            if (ri != null && ri.activityInfo != null) {
+                cachedHomePkg = ri.activityInfo.packageName;
+                return cachedHomePkg;
+            }
+        } catch (Exception ignored) {}
+        return "com.miui.home";
+    }
+
+    /** Coarse-grid search for a desktop point far from every
+     *  icon/widget/floating window. Null when nothing is safely
+     *  blank or the tree looks incomplete — never tap an icon. */
+    private float[] findDesktopBlankPoint() {
+        try {
+            AccessibilityNodeInfo root = getRootInActiveWindow();
+            if (root == null) return null;
+            int w = getResources().getDisplayMetrics().widthPixels;
+            int h = getResources().getDisplayMetrics().heightPixels;
+            float density = getResources()
+                    .getDisplayMetrics().density;
+            java.util.List<Rect> blocks =
+                    new java.util.ArrayList<Rect>();
+            int[] budget = {900};
+            collectNodeBounds(root, blocks, 0, budget, w, h);
+            root.recycle();
+            if (budget[0] <= 0) return null; // tree truncated: unsafe
+            // Floating / PiP / small windows over the desktop are
+            // not in the launcher tree; avoid their bounds too.
+            try {
+                for (AccessibilityWindowInfo win : getWindows()) {
+                    if (win.getType()
+                            == AccessibilityWindowInfo.TYPE_APPLICATION) {
+                        AccessibilityNodeInfo r = win.getRoot();
+                        String wp = r != null
+                                && r.getPackageName() != null
+                                ? r.getPackageName().toString() : "";
+                        if (r != null) r.recycle();
+                        if (wp.equals(homePackageName())
+                                || wp.contains("launcher")) continue;
+                    }
+                    Rect wb = new Rect();
+                    win.getBoundsInScreen(wb);
+                    if (wb.width() > 0 && wb.height() > 0
+                            && wb.width() < w) {
+                        blocks.add(wb);
+                    }
+                }
+            } catch (Exception ignored) {}
+            if (blocks.size() < 3) return null; // tree looks incomplete
+            // Expand every block: icon touch area extends past the
+            // drawn bounds (label + cell padding).
+            int pad = (int) (8 * density);
+            for (Rect r : blocks) r.inset(-pad, -pad);
+            float bestScore = -1;
+            float[] best = null;
+            for (float fx = 0.10f; fx <= 0.901f; fx += 0.05f) {
+                for (float fy = 0.12f; fy <= 0.841f; fy += 0.04f) {
+                    float x = fx * w, y = fy * h;
+                    float minDist = Float.MAX_VALUE;
+                    for (Rect r : blocks) {
+                        float dx = x < r.left ? r.left - x
+                                : x > r.right ? x - r.right : 0;
+                        float dy = y < r.top ? r.top - y
+                                : y > r.bottom ? y - r.bottom : 0;
+                        float d = (float) Math.sqrt(dx * dx + dy * dy);
+                        if (d < minDist) minDist = d;
+                    }
+                    if (minDist > bestScore) {
+                        bestScore = minDist;
+                        best = new float[]{x, y};
+                    }
+                }
+            }
+            float need = 28f * density;
+            return bestScore >= need ? best : null;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private static void collectNodeBounds(AccessibilityNodeInfo node,
+            java.util.List<Rect> out, int depth, int[] budget,
+            int screenW, int screenH) {
+        if (node == null || depth > 14 || budget[0]-- <= 0) return;
+        try {
+            Rect r = new Rect();
+            node.getBoundsInScreen(r);
+            int w = r.width(), h = r.height();
+            boolean hasText = (node.getText() != null
+                    && node.getText().length() > 0)
+                    || (node.getContentDescription() != null
+                            && node.getContentDescription().length() > 0);
+            // Icons/widgets: any clickable node that is not a
+            // near-full-screen container, plus text leaves (icon
+            // labels sit in the touch cell). Containers covering
+            // most of the screen are the desktop itself.
+            if (w > 0 && h > 0
+                    && (long) w * h < (long) screenW * screenH * 2 / 5
+                    && (node.isClickable() || node.isLongClickable()
+                            || (hasText && node.getChildCount() == 0))) {
+                out.add(r);
+            }
+            for (int i = 0; i < node.getChildCount(); i++) {
+                AccessibilityNodeInfo child = node.getChild(i);
+                if (child == null) continue;
+                collectNodeBounds(child, out, depth + 1, budget,
+                        screenW, screenH);
+                child.recycle();
+            }
+        } catch (Exception ignored) {}
     }
 
     static boolean goBack() {

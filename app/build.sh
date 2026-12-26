@@ -57,16 +57,20 @@ cp "$BUILD/app-unsigned.apk" "$BUILD/app-with-dex.apk"
 "$BT/zipalign" -f 4 "$BUILD/app-with-dex.apk" "$BUILD/app-aligned.apk"
 
 echo "== sign =="
-# Neutral release keystore (v3.1.0+). Old familyguard.keystore kept as backup only.
-KEYSTORE="$ROOT/familyguard-release.keystore"
+# Signing keystore is NOT in this repo. Point FG_KEYSTORE at your own
+# keystore and set FG_KS_PASS to its password; if the file does not exist
+# a fresh one is generated with that password (your APK then cannot
+# upgrade over the official release build, which uses the author's key).
+KEYSTORE="${FG_KEYSTORE:-$ROOT/familyguard-release.keystore}"
+: "${FG_KS_PASS:?set FG_KS_PASS to your keystore password}"
 if [ ! -f "$KEYSTORE" ]; then
   keytool -genkeypair -v -keystore "$KEYSTORE" -alias familyguard \
     -keyalg RSA -keysize 2048 -validity 10000 \
-    -storepass familyguard -keypass familyguard \
+    -storepass "$FG_KS_PASS" -keypass "$FG_KS_PASS" \
     -dname "CN=FamilyGuard, O=FamilyGuard"
 fi
 "$BT/apksigner" sign --ks "$KEYSTORE" --ks-key-alias familyguard \
-  --ks-pass pass:familyguard --key-pass pass:familyguard \
+  --ks-pass "pass:$FG_KS_PASS" --key-pass "pass:$FG_KS_PASS" \
   --out "$ROOT/FamilyGuard.apk" "$BUILD/app-aligned.apk"
 
 echo "== verify =="

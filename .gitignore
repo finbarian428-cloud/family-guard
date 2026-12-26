@@ -1,9 +1,6 @@
+*.keystore
 *.apk
 *.idsig
-*.keystore
-*.jks
-build/
-tools/
-.gradle/
-local.properties
-donate-qr.jpg
+app/build/
+app/tools/
+.env

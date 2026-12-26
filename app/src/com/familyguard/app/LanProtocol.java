@@ -169,7 +169,7 @@ final class LanProtocol {
     /** Exponential backoff with deterministic jitter: 1s,2s,4s...
      *  capped 30s. A peer that closes every dial immediately must
      *  not be re-dialled on every 3s beacon (310 disconnects and
-     *  a laggy UI on Guo's phone). */
+     *  a laggy UI on the monitor phone). */
     static long backoffMs(int consecutiveFailures, long jitterSeed) {
         if (consecutiveFailures <= 0) return 0L;
         long base = 1000L << Math.min(consecutiveFailures - 1, 5);

@@ -8,6 +8,12 @@ import android.content.Intent;
 public class WatchdogReceiver extends BroadcastReceiver {
     @Override
     public void onReceive(Context context, Intent intent) {
+        if (intent != null
+                && "com.familyguard.app.TERMINAL_TICK".equals(
+                        intent.getAction())) {
+            GuardService.onTerminalAlarm(context);
+            return;
+        }
         if (Config.isConfigured(context) && Config.serviceEnabled(context)
                 && GuardService.instance == null) {
             try {

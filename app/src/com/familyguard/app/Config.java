@@ -79,6 +79,55 @@ final class Config {
         prefs(ctx).edit().putBoolean("offline_alerts", on).apply();
     }
 
+    // ----- 小终端 (v1.4.0, control end, per-device, default OFF) -----
+    // A desk/wall ESP32 terminal shows a status summary so monitoring
+    // does not occupy a phone. Default off: most families have no
+    // terminal, and turning it on starts broadcasting an encrypted
+    // summary (device names, current apps, battery, alerts — never
+    // screenshots) on the LAN and the relay, so it should be an
+    // explicit choice on the monitoring device that owns the summary.
+
+    static boolean terminalEnabled(Context ctx) {
+        return prefs(ctx).getBoolean("terminal_enabled", false);
+    }
+
+    static void setTerminalEnabled(Context ctx, boolean on) {
+        prefs(ctx).edit().putBoolean("terminal_enabled", on).apply();
+    }
+
+    // ----- 远程息屏锁屏方式 (v1.4.6, control end, per-device) -----
+    // "admin" = 第三方锁屏 (device-admin lockNow; next unlock may
+    // demand the PIN/password and refuse fingerprint/face).
+    // "gesture" = 系统双击锁屏 (go home, double-tap a blank area of
+    // the desktop; needs the tablet's own 双击空白处锁屏 setting on,
+    // unlock behaves exactly like the user locked it by hand).
+    // Stored on the monitoring device that sends the command, so
+    // each parent phone keeps its own choice.
+    static final String SCREEN_OFF_ADMIN = "admin";
+    static final String SCREEN_OFF_GESTURE = "gesture";
+
+    static String screenOffMode(Context ctx, String deviceId) {
+        String v = null;
+        if (deviceId != null && deviceId.length() > 0) {
+            v = prefs(ctx).getString(
+                    "screen_off_mode_" + deviceId, null);
+        }
+        if (v == null) {
+            v = prefs(ctx).getString("screen_off_mode",
+                    SCREEN_OFF_ADMIN);
+        }
+        return SCREEN_OFF_GESTURE.equals(v) ? v : SCREEN_OFF_ADMIN;
+    }
+
+    static void setScreenOffMode(Context ctx, String deviceId,
+            String mode) {
+        String key = deviceId != null && deviceId.length() > 0
+                ? "screen_off_mode_" + deviceId : "screen_off_mode";
+        prefs(ctx).edit().putString(key,
+                SCREEN_OFF_GESTURE.equals(mode)
+                        ? SCREEN_OFF_GESTURE : SCREEN_OFF_ADMIN).apply();
+    }
+
     // ----- screenshot retention (control end, v2.1) -----
     // Screenshots are view-once patrol images, not an archive: only the
     // latest per device is ever kept, and it auto-expires per this
@@ -1128,6 +1177,20 @@ final class Config {
      */
     static String syncTopic(Context ctx) {
         return prefs(ctx).getString("topic_base", "fg1/none") + "/sync";
+    }
+
+    /**
+     * 小终端 topic (v1.4.0): the monitoring device publishes an
+     * encrypted status summary here (retained on the relay, plus a
+     * LAN UDP broadcast copy); the ESP32 terminal subscribes and
+     * decrypts with the domain-separated terminal key (Kterm).
+     * Summary only — screenshots/live frames never go to the terminal.
+     * v1.4.2: terminalTopic+"/cmd" is the reverse channel — the
+     * terminal publishes remind/close commands there (plus a LAN
+     * UDP copy), the monitoring device subscribes and executes.
+     */
+    static String terminalTopic(Context ctx) {
+        return prefs(ctx).getString("topic_base", "fg1/none") + "/terminal";
     }
 
     static Set<String> blacklist(Context ctx) {

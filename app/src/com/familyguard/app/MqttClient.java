@@ -127,6 +127,14 @@ final class MqttClient {
      * fire-and-forget path lost screenshot chunks on public brokers.
      */
     void publish(String topic, String payload, int qos) throws IOException {
+        publish(topic, payload, qos, false);
+    }
+
+    /** Retained publish: broker keeps the last copy and hands it to
+     *  new subscribers (小终端 summary, so a rebooted terminal shows
+     *  the latest state immediately instead of waiting). */
+    void publish(String topic, String payload, int qos, boolean retain)
+            throws IOException {
         ByteArrayOutputStream body = new ByteArrayOutputStream();
         writeUtf(body, topic);
         AckWaiter waiter = null;
@@ -140,7 +148,8 @@ final class MqttClient {
         }
         body.write(payload.getBytes(StandardCharsets.UTF_8));
         try {
-            writePacket(qos == 1 ? 0x32 : 0x30, body.toByteArray());
+            writePacket((qos == 1 ? 0x32 : 0x30) | (retain ? 0x01 : 0),
+                    body.toByteArray());
         } catch (IOException e) {
             if (waiter != null) ackWaiters.remove(id);
             throw e;
