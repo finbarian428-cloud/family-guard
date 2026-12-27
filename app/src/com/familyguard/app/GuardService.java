@@ -5825,7 +5825,7 @@ public class GuardService extends Service {
         Config.setDevicesJson(this, devices.toString());
         lastStateRxAt = now;
         // v1.4.5: push to the terminal FIRST, before rules sync /
-        // logging / notifications below. 手机收到变化就立刻推.
+        // logging / notifications below. Guo: 手机收到变化就立刻推.
         // The signature gate inside decides changed-vs-heartbeat,
         // so unchanged 10s heartbeats still do not spam.
         if ("alert".equals(type) || "tamper".equals(type)
@@ -6567,7 +6567,9 @@ public class GuardService extends Service {
         appendLog(this, line);
     }
 
-    static void appendLog(Context ctx, String line) {
+    // Synchronized: log writes come from many threads and the
+    // read-prepend-write cycle lost entries under concurrency.
+    static synchronized void appendLog(Context ctx, String line) {
         String time = new SimpleDateFormat("HH:mm:ss", Locale.CHINA).format(new Date());
         String old = Config.prefs(ctx).getString("event_log", "");
         String updated = time + "  " + line + (old.length() > 0 ? "\n" + old : "");
@@ -6841,6 +6843,7 @@ public class GuardService extends Service {
                     android.provider.Settings.Secure.DEFAULT_INPUT_METHOD);
             if (ime != null && ime.startsWith(pkg + "/")) return true;
         } catch (Exception ignored) {}
+        if (isSystemComponentWithoutLauncher(pkg)) return true;
         try {
             // The device's dialer (emergency calls must always work).
             Intent dial = new Intent(Intent.ACTION_DIAL);
@@ -6852,6 +6855,39 @@ public class GuardService extends Service {
             }
         } catch (Exception ignored) {}
         return false;
+    }
+
+    private static final java.util.Map<String, Boolean>
+            systemComponentCache =
+            new java.util.concurrent.ConcurrentHashMap<String, Boolean>();
+
+    /**
+     * Generic system-functional-component exemption (v1.4.8): a
+     * preinstalled system package with no launcher entry is a
+     * functional component (overlay, provider, daemon, settings
+     * sub-page host...), not an app the child chooses to open, so
+     * whitelist/blacklist enforcement must never bounce it. The
+     * name list alone kept missing brand components. User-facing
+     * system apps (browser, store, gallery...) have a launcher
+     * entry and stay fully controllable. Cached per package;
+     * package installs do not change a system package's nature.
+     */
+    boolean isSystemComponentWithoutLauncher(String pkg) {
+        Boolean cached = systemComponentCache.get(pkg);
+        if (cached != null) return cached.booleanValue();
+        boolean result = false;
+        try {
+            PackageManager pm = getPackageManager();
+            ApplicationInfo ai = pm.getApplicationInfo(pkg, 0);
+            boolean system = ai != null
+                    && (ai.flags & ApplicationInfo.FLAG_SYSTEM) != 0;
+            if (system) {
+                Intent launch = pm.getLaunchIntentForPackage(pkg);
+                result = launch == null;
+            }
+        } catch (Exception ignored) {}
+        systemComponentCache.put(pkg, result);
+        return result;
     }
 
     /** Name-based essential check (mirror in MainActivity). */
@@ -6886,7 +6922,35 @@ public class GuardService extends Service {
                 || pkg.startsWith("com.baidu.input")
                 || pkg.contains("launcher")
                 || pkg.endsWith(".home")
-                || pkg.contains("quickstep");
+                || pkg.contains("quickstep")
+                // System functional components (v1.4.8): screenshot /
+                // screen-record overlays, bluetooth/NFC stacks, media
+                // and storage providers, wallpaper/AOD, power and
+                // security daemons, account/cloud sync, share sheet
+                // helpers. These surface as foreground/visible windows
+                // during normal system actions and must never be
+                // bounced by whitelist mode.
+                || pkg.contains("screenshot")
+                || pkg.contains("screenrecorder")
+                || "com.android.bluetooth".equals(pkg)
+                || "com.android.nfc".equals(pkg)
+                || pkg.startsWith("com.android.providers.")
+                || "com.android.externalstorage".equals(pkg)
+                || pkg.contains("wallpaper")
+                || pkg.contains(".aod")
+                || pkg.contains("powerkeeper")
+                || pkg.contains("securitycore")
+                || pkg.contains("guardprovider")
+                || pkg.contains(".daemon")
+                || "com.miui.system".equals(pkg)
+                || pkg.contains("personalassistant")
+                || pkg.contains("quicksearchbox")
+                || pkg.contains("mishare")
+                || pkg.contains("mi_connect")
+                || pkg.contains("cloudservice")
+                || "com.xiaomi.account".equals(pkg)
+                || pkg.contains("freeform")
+                || pkg.contains("miui.phrase");
     }
 
     /** Drop any protected packages that somehow got into the blacklist. */
@@ -7023,7 +7087,35 @@ public class GuardService extends Service {
                 || "com.miui.home".equals(pkg)
                 || pkg.contains("launcher")
                 || pkg.endsWith(".home")
-                || pkg.contains("quickstep");
+                || pkg.contains("quickstep")
+                // System functional components (v1.4.8): screenshot /
+                // screen-record overlays, bluetooth/NFC stacks, media
+                // and storage providers, wallpaper/AOD, power and
+                // security daemons, account/cloud sync, share sheet
+                // helpers. These surface as foreground/visible windows
+                // during normal system actions and must never be
+                // bounced by whitelist mode.
+                || pkg.contains("screenshot")
+                || pkg.contains("screenrecorder")
+                || "com.android.bluetooth".equals(pkg)
+                || "com.android.nfc".equals(pkg)
+                || pkg.startsWith("com.android.providers.")
+                || "com.android.externalstorage".equals(pkg)
+                || pkg.contains("wallpaper")
+                || pkg.contains(".aod")
+                || pkg.contains("powerkeeper")
+                || pkg.contains("securitycore")
+                || pkg.contains("guardprovider")
+                || pkg.contains(".daemon")
+                || "com.miui.system".equals(pkg)
+                || pkg.contains("personalassistant")
+                || pkg.contains("quicksearchbox")
+                || pkg.contains("mishare")
+                || pkg.contains("mi_connect")
+                || pkg.contains("cloudservice")
+                || "com.xiaomi.account".equals(pkg)
+                || pkg.contains("freeform")
+                || pkg.contains("miui.phrase");
         if (!host) return false;
         String cls = className.toLowerCase(Locale.US);
         return cls.contains("recents")
@@ -7352,7 +7444,7 @@ public class GuardService extends Service {
             // the next unlock behaves normally (no forced PIN).
             // Needs this device's 双击空白处锁屏 setting on; if the
             // screen stays lit we say so instead of silently
-            // falling back to the admin lock.
+            // falling back to the admin lock Guo asked to avoid.
             if (GuardAccessibilityService.instance == null) {
                 failScreenOff("系统双击锁屏需要无障碍服务，"
                         + "这台设备没开启");
@@ -7681,7 +7773,7 @@ public class GuardService extends Service {
     static final int TERMINAL_UDP_PORT = 39131;
     static final int TERMINAL_CMD_UDP_PORT = 39132;
     private volatile long lastTerminalPublishAt;
-    // v1.4.4 diagnostics + change detection (状态没变不用推，
+    // v1.4.4 diagnostics + change detection (Guo: 状态没变不用推，
     // 变了推一次；终端刚上线靠低频心跳/补发请求拿到第一次).
     private volatile String lastTerminalSignature = "";
     private volatile long lastTerminalAttemptAt;
@@ -8041,7 +8133,7 @@ public class GuardService extends Service {
     }
 
     /** Settings-page diagnostic line (v1.4.4): when did we last try,
-     *  did it go out, is the wake lock held. Lets the parent tell "phone not
+     *  did it go out, is the wake lock held. Lets Guo tell "phone not
      *  sending" apart from "terminal not receiving" without logcat. */
     static String terminalDiagText() {
         GuardService s = instance;

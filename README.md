@@ -5,8 +5,8 @@
 
 ![监控端首页](screenshots/01-monitor-home.jpg)
 
-> 当前版本：App v1.4.7 / 小终端固件 v2.3
-> Current version: App v1.4.7 / desktop terminal firmware v2.3
+> 当前版本：App v1.4.9 / 小终端固件 v2.3
+> Current version: App v1.4.9 / desktop terminal firmware v2.3
 > 应用界面目前为简体中文；英文说明主要供开发者和海外用户了解项目。
 > The app UI is currently in Simplified Chinese. The English section is for developers and international readers.
 
@@ -16,7 +16,7 @@
 | [`terminal/`](terminal/) | 可选桌面小终端固件源码（微雪 ESP32-S3-Touch-LCD-3.5，学伴状态显示 + 小智语音助手双功能） |
 | [`screenshots/`](screenshots/) | 应用截图 |
 
-下载：[Releases](../../releases) 里 `v1.4.7` 是 App 安装包，`terminal-v2.3` 是小终端固件。
+下载：[Releases](../../releases) 里 `v1.4.9` 是 App 安装包，`terminal-v2.3` 是小终端固件。
 
 ---
 
@@ -62,7 +62,7 @@
 
 ### 快速开始
 
-1. 在所有设备上安装同一个 APK（Releases 里的 `FamilyGuard-v1.4.7.apk`）。
+1. 在所有设备上安装同一个 APK（Releases 里的 `FamilyGuard-v1.4.9.apk`）。
 2. 家长设备选择“监控端”，孩子设备选择“被监控端”。
 3. 按应用内向导设置家庭码、主密码和设备名称；新设备也可以扫描监控端生成的配对二维码加入。
 4. 在被监控端按分步向导开启使用情况访问、无障碍、通知和电池优化白名单，建议开启设备管理员防卸载。
@@ -171,7 +171,7 @@ Instead of only reporting screen time after the fact, FamilyGuard shows what the
 
 ### Quick start
 
-1. Install the same APK (`FamilyGuard-v1.4.7.apk` from Releases) on every device.
+1. Install the same APK (`FamilyGuard-v1.4.9.apk` from Releases) on every device.
 2. Choose **monitor** on the parent device and **monitored device** on the child's device.
 3. Follow the in-app wizard to set a family code, main password, and device name. New devices can also join by scanning a pairing QR code from an existing monitor.
 4. On the monitored device, enable Usage Access, Accessibility, notifications, and battery-optimization exemption. Device-admin uninstall protection is recommended.

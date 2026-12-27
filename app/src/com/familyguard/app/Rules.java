@@ -322,7 +322,7 @@ final class Rules {
     }
 
     /** Append if id not present. Returns true if added. */
-    static boolean auditAdd(Context ctx, JSONObject entry) {
+    static synchronized boolean auditAdd(Context ctx, JSONObject entry) {
         JSONArray arr = auditLog(ctx);
         String id = entry.optString("id", "");
         for (int i = 0; i < arr.length(); i++) {

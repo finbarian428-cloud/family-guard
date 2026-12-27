@@ -3685,6 +3685,12 @@ public class MainActivity extends Activity {
         java.util.List<String> listed = new ArrayList<String>();
         listed.addAll(blacklistSet(deviceId));
         listed.addAll(whitelistSet(deviceId));
+        JSONObject lims = Rules.get(this, deviceId)
+                .optJSONObject("limits");
+        if (lims != null) {
+            java.util.Iterator<String> kit = lims.keys();
+            while (kit.hasNext()) listed.add(kit.next());
+        }
         java.util.Collections.sort(listed);
         for (String pkg : listed) {
             if (!out.contains(pkg)
@@ -3927,7 +3933,7 @@ public class MainActivity extends Activity {
                             .equals(screenOffArmedDevice);
             boolean pending = System.currentTimeMillis()
                     < screenOffPendingUntil && !off;
-            // Red filled (白底不行，颜色红一点), white text.
+            // Red filled (Guo: 白底不行，颜色红一点), white text.
             // Armed confirm state is darker red + explicit label.
             int bg = armed ? Color.rgb(153, 27, 27) : C_RED;
             screenOffButton.setBackground(pressable(bg, 14, bg, 0));
@@ -3956,7 +3962,7 @@ public class MainActivity extends Activity {
                 boolean sel = modes[i].equals(cur);
                 // No emoji/radio glyphs: they render at different
                 // sizes and made the two halves look mismatched
-                // (真机截图 v1.4.6). Selected = soft fill +
+                // (Guo screenshot v1.4.6). Selected = soft fill +
                 // primary outline + bold, same shape both sides.
                 b.setText(labels[i]);
                 b.setBackground(pressable(
@@ -3991,7 +3997,7 @@ public class MainActivity extends Activity {
      *  The switch gets a fixed 56dp slot with no padding: the
      *  stock Switch measured wider than its track on some ROMs
      *  and the track ran past the card edge, looking clipped
-     *  (真机截图 v1.4.6, 白名单模式 switch). */
+     *  (Guo screenshot v1.4.6, 白名单模式 switch). */
     private LinearLayout switchLine(String title, String sub, boolean on,
                                     CompoundButton.OnCheckedChangeListener l) {
         LinearLayout line = new LinearLayout(this);
@@ -4038,7 +4044,7 @@ public class MainActivity extends Activity {
         LinearLayout screenOffCard = card();
         // 远程息屏 (v1.4.5 top of 管控; v1.4.6 red button, double-tap
         // confirm instead of operation PIN, lock-mode switch beside
-        // it — 单独功能方便按、不用操作密码点两下防误触、
+        // it — Guo: 单独功能方便按、不用操作密码点两下防误触、
         // 第三方锁屏影响解锁所以要能选系统双击锁屏).
         tvScreenOffStatus = text("🌙 设备已息屏", 15, C_TEXT2, true);
         tvScreenOffStatus.setPadding(0, 0, 0, dp(8));
@@ -4156,7 +4162,7 @@ public class MainActivity extends Activity {
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.WRAP_CONTENT);
         // Secondary control: inset + shorter than the red
-        // primary button above it (级别不该同级).
+        // primary button above it (Guo: 级别不该同级).
         modeLp.setMargins(dp(24), dp(8), dp(24), 0);
         modeSeg.setLayoutParams(modeLp);
         final String[] soModes = {Config.SCREEN_OFF_ADMIN,
@@ -4281,6 +4287,13 @@ public class MainActivity extends Activity {
                                 ? lim.optInt("sessionMin", 0) + " 分钟" : "不限"),
                         13, C_TEXT2, false));
                 row.addView(texts);
+                final String rowLabel = lim.optString("label", pkg);
+                row.setClickable(true);
+                row.setOnClickListener(new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        limitDialog(pkg, rowLabel);
+                    }
+                });
                 Button edit = smallButton("修改", C_PRIMARY_SOFT, C_PRIMARY);
                 edit.setOnClickListener(new View.OnClickListener() {
                     @Override public void onClick(View v) {
@@ -4292,21 +4305,99 @@ public class MainActivity extends Activity {
                     }
                 });
                 row.addView(edit);
+                Button del = smallButton("删除", C_SURFACE, C_RED);
+                del.setOnClickListener(new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        confirmDialog("删除限时？",
+                                "删除后「" + rowLabel
+                                        + "」不再限时。",
+                                "删除", C_RED, new Runnable() {
+                                    @Override public void run() {
+                                        editRules("删除限时：" + rowLabel,
+                                                new RulesEdit() {
+                                            @Override public void edit(
+                                                    JSONObject r)
+                                                    throws Exception {
+                                                JSONObject lims = r
+                                                        .optJSONObject(
+                                                                "limits");
+                                                if (lims != null) {
+                                                    lims.remove(pkg);
+                                                }
+                                            }
+                                        });
+                                    }
+                                }, null);
+                    }
+                });
+                row.addView(del);
                 limitCard.addView(row);
             }
         }
-        Button addLimit = button("＋ 添加限时应用", C_PRIMARY, Color.WHITE);
+        Button addLimit = button("＋ 添加 / 管理限时应用", C_PRIMARY, Color.WHITE);
         addLimit.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
-                appPickerDialog("选择要限时的应用（单选后点确定）",
-                        new java.util.HashSet<String>(), new SetDone() {
+                final java.util.Set<String> initial =
+                        new java.util.HashSet<String>();
+                JSONObject curLims = Rules.get(MainActivity.this,
+                        resolvedSelectedDeviceId())
+                        .optJSONObject("limits");
+                if (curLims != null) {
+                    java.util.Iterator<String> kit = curLims.keys();
+                    while (kit.hasNext()) initial.add(kit.next());
+                }
+                appPickerDialog("选择限时应用（打勾 = 已限时）",
+                        initial, new SetDone() {
                             @Override public void done(
                                     java.util.Set<String> set) {
-                                if (set.isEmpty()) return;
-                                String pkg = set.iterator().next();
-                                limitDialog(pkg, appLabelFromCache(pkg));
+                                java.util.List<String> added =
+                                        new ArrayList<String>();
+                                java.util.Set<String> removed =
+                                        new java.util.HashSet<String>();
+                                for (String pkg : set) {
+                                    if (!initial.contains(pkg)) {
+                                        added.add(pkg);
+                                    }
+                                }
+                                for (String pkg : initial) {
+                                    if (!set.contains(pkg)) {
+                                        removed.add(pkg);
+                                    }
+                                }
+                                if (added.isEmpty()
+                                        && removed.isEmpty()) {
+                                    toast("没有变化：打勾的是已限时应用，"
+                                            + "取消勾选再点确定可删除限时；"
+                                            + "改时长点列表里的「修改」");
+                                    return;
+                                }
+                                if (added.isEmpty()) {
+                                    final java.util.Set<String> rm =
+                                            removed;
+                                    editRules("删除限时（" + rm.size()
+                                            + " 个应用）",
+                                            new RulesEdit() {
+                                        @Override public void edit(
+                                                JSONObject r)
+                                                throws Exception {
+                                            JSONObject lims = r
+                                                    .optJSONObject(
+                                                            "limits");
+                                            if (lims != null) {
+                                                for (String pkg : rm) {
+                                                    lims.remove(pkg);
+                                                }
+                                            }
+                                        }
+                                    });
+                                    return;
+                                }
+                                limitDialogFor(added, removed, null);
                             }
-                        });
+                        }, null, null, null, null, true,
+                        "打勾 = 已限时，排在最前；新勾选的应用点确定后"
+                                + "设置时长，取消勾选再点确定 = 删除限时。"
+                                + "⭐常用应用排在最前，长按可置顶。");
             }
         });
         limitCard.addView(addLimit);
@@ -4870,7 +4961,7 @@ public class MainActivity extends Activity {
                                  final java.util.Set<String>
                                          conflictRemovals) {
         appPickerDialog(title, initial, done, conflictSet,
-                conflictName, targetName, conflictRemovals, false);
+                conflictName, targetName, conflictRemovals, false, null);
     }
 
     private void appPickerDialog(String title,
@@ -4882,6 +4973,21 @@ public class MainActivity extends Activity {
                                  final java.util.Set<String>
                                          conflictRemovals,
                                  final boolean showCommon) {
+        appPickerDialog(title, initial, done, conflictSet,
+                conflictName, targetName, conflictRemovals, showCommon,
+                null);
+    }
+
+    private void appPickerDialog(String title,
+                                 final java.util.Set<String> initial,
+                                 final SetDone done,
+                                 final java.util.Set<String> conflictSet,
+                                 final String conflictName,
+                                 final String targetName,
+                                 final java.util.Set<String>
+                                         conflictRemovals,
+                                 final boolean showCommon,
+                                 final String pickerNote) {
         final String pickerDeviceId = resolvedSelectedDeviceId();
         JSONArray apps = cachedApps();
         if (apps.length() == 0) {
@@ -4933,7 +5039,8 @@ public class MainActivity extends Activity {
         sysRow.addView(sysSwitch);
         box.addView(sysRow);
         if (showCommon) {
-            TextView note = text("桌面、系统界面（音量/通知）、输入法、"
+            TextView note = text(pickerNote != null ? pickerNote
+                    : "桌面、系统界面（音量/通知）、输入法、"
                     + "电话等系统必需组件始终允许，不用选。"
                     + "⭐常用应用排在最前，长按应用可置顶/取消置顶。",
                     13, C_TEXT2, false);
@@ -4955,12 +5062,16 @@ public class MainActivity extends Activity {
                 box.addView(warn);
             }
         }
+        // v1.4.8: the list takes all remaining dialog height
+        // (weight), and the picker box is NOT wrapped in another
+        // scroll container below. Nested scrolling pushed the
+        // whole list below the fold: only the search box was
+        // visible and the list looked search-only.
         ScrollView sv = new ScrollView(this);
         sv.setLayoutParams(new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                Math.min(dp(380), Math.max(dp(160),
-                        (int) (getResources().getDisplayMetrics()
-                                .heightPixels * 0.45f)))));
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        sv.setVerticalScrollBarEnabled(true);
+        sv.setScrollbarFadingEnabled(false);
         final LinearLayout list = new LinearLayout(this);
         list.setOrientation(LinearLayout.VERTICAL);
         sv.addView(list);
@@ -5017,9 +5128,17 @@ public class MainActivity extends Activity {
                 }
                 java.util.List<JSONObject> ordered =
                         new ArrayList<JSONObject>();
+                // Already-selected (checked) apps first, then
+                // 常用, then the rest — same as black/white lists.
+                for (JSONObject o : visible) {
+                    if (selected.contains(o.optString("p", ""))) {
+                        ordered.add(o);
+                    }
+                }
                 for (String pkg : common) {
                     for (JSONObject o : visible) {
-                        if (pkg.equals(o.optString("p", ""))) {
+                        if (pkg.equals(o.optString("p", ""))
+                                && !ordered.contains(o)) {
                             ordered.add(o);
                             break;
                         }
@@ -5033,7 +5152,7 @@ public class MainActivity extends Activity {
                         rowIdx++) {
                     JSONObject o = ordered.get(rowIdx);
                     if (showCommon && rowIdx == 0 && commonCount > 0) {
-                        TextView h = text("⭐ 常用应用",
+                        TextView h = text("⭐ 常用 / 已选应用",
                                 13, C_TEXT2, true);
                         h.setPadding(dp(4), dp(6), dp(4), dp(2));
                         list.addView(h);
@@ -5274,9 +5393,15 @@ public class MainActivity extends Activity {
             }
         };
         handler.postDelayed(poll, 1000);
+        // Fixed-height box: header rows + full app list visible
+        // immediately, scrolling inside the list only.
+        box.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                Math.max(dp(320), (int) (getResources()
+                        .getDisplayMetrics().heightPixels * 0.72f))));
         showStyledNoAutoFocus(new AlertDialog.Builder(this)
                 .setTitle(title)
-                .setView(dialogScroll(box))
+                .setView(box)
                 .setPositiveButton("确定", new DialogInterface.OnClickListener() {
                     @Override public void onClick(DialogInterface d, int w) {
                         done.done(selected);
@@ -5287,14 +5412,34 @@ public class MainActivity extends Activity {
     }
 
     private void limitDialog(final String pkg, final String label) {
+        java.util.List<String> one = new ArrayList<String>();
+        one.add(pkg);
+        limitDialogFor(one, new java.util.HashSet<String>(), label);
+    }
+
+    /** Set/edit limit for one or more apps; removals (unchecked in
+     *  the picker) are deleted in the same save. */
+    private void limitDialogFor(final java.util.List<String> pkgs,
+            final java.util.Set<String> removals,
+            final String singleLabel) {
+        if (pkgs.isEmpty()) return;
+        final String pkg = pkgs.get(0);
+        final String label = pkgs.size() == 1
+                ? (singleLabel != null ? singleLabel
+                        : appLabelFromCache(pkg))
+                : pkgs.size() + " 个应用";
         JSONObject rules = Rules.get(this, resolvedSelectedDeviceId());
         JSONObject limits = rules.optJSONObject("limits");
         JSONObject cur = limits == null ? null : limits.optJSONObject(pkg);
+        if (pkgs.size() > 1) cur = null;
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(dp(20), dp(8), dp(20), 0);
         box.addView(text("给「" + label + "」设限时，0 = 不限。"
-                + "到时自动关闭，孩子可在设备上申请多用 10 分钟。",
+                + "到时自动关闭，孩子可在设备上申请多用 10 分钟。"
+                + (removals.isEmpty() ? ""
+                        : "保存时同时删除 " + removals.size()
+                                + " 个已取消勾选应用的限时。"),
                 14, C_TEXT2, false));
         final EditText daily = input("每天上限（分钟），如 40", false);
         daily.setInputType(InputType.TYPE_CLASS_NUMBER);
@@ -5309,14 +5454,19 @@ public class MainActivity extends Activity {
         box.addView(text("单次上限（分钟）", 14, C_TEXT, true));
         box.addView(session);
         AlertDialog.Builder b = new AlertDialog.Builder(this)
-                .setTitle("" + label + " 限时")
+                .setTitle(label + " 限时")
                 .setView(dialogScroll(box))
-                .setPositiveButton("保存", new DialogInterface.OnClickListener() {
+                .setPositiveButton("确定保存",
+                        new DialogInterface.OnClickListener() {
                     @Override public void onClick(DialogInterface d, int w) {
                         final int dailyMin = parseIntSafe(
                                 daily.getText().toString(), 0);
                         final int sessionMin = parseIntSafe(
                                 session.getText().toString(), 0);
+                        for (String p : pkgs) {
+                            recordFavToggle(
+                                    resolvedSelectedDeviceId(), p);
+                        }
                         editRules("设置限时：" + label + " 每天" + dailyMin
                                 + "分/单次" + sessionMin + "分",
                                 new RulesEdit() {
@@ -5328,14 +5478,23 @@ public class MainActivity extends Activity {
                                             lims = new JSONObject();
                                             r.put("limits", lims);
                                         }
-                                        if (dailyMin <= 0 && sessionMin <= 0) {
-                                            lims.remove(pkg);
-                                        } else {
-                                            JSONObject e = new JSONObject();
-                                            e.put("dailyMin", dailyMin);
-                                            e.put("sessionMin", sessionMin);
-                                            e.put("label", label);
-                                            lims.put(pkg, e);
+                                        for (String p : removals) {
+                                            lims.remove(p);
+                                        }
+                                        for (String p : pkgs) {
+                                            if (dailyMin <= 0
+                                                    && sessionMin <= 0) {
+                                                lims.remove(p);
+                                            } else {
+                                                JSONObject e =
+                                                        new JSONObject();
+                                                e.put("dailyMin", dailyMin);
+                                                e.put("sessionMin",
+                                                        sessionMin);
+                                                e.put("label",
+                                                        appLabelFromCache(p));
+                                                lims.put(p, e);
+                                            }
                                         }
                                     }
                                 });
@@ -6581,6 +6740,11 @@ public class MainActivity extends Activity {
         logCard.setPadding(dp(12), dp(10), dp(6), dp(10));
         logCard.setLayoutParams(new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        // v1.4.8: this page is rebuilt on every open with a fresh
+        // empty tvLog; without clearing the cache, updateLogView
+        // saw "unchanged" text and left the new view blank
+        // whenever no new event had arrived since last viewing.
+        lastLogText = null;
         tvLog = text("", 13, C_TEXT, false);
         tvLog.setTypeface(Typeface.MONOSPACE);
         tvLog.setLineSpacing(dp(3), 1.1f);
@@ -11217,6 +11381,8 @@ public class MainActivity extends Activity {
                 + "正式版之后的变化记录在这里。");
         ll.addView(intro);
         String[][] entries = {
+            {"v1.4.9", "应用限时更好管理：已限时的应用在选择列表里打着勾排在最前，搜索也能看到打勾；取消勾选点确定即可删除限时，新勾选的应用点确定后设置时长。限时列表里每行可直接点开修改，也有删除按钮，设置时长对话框有明确的「确定保存」。只需更新监控端，被监控端不用更新。"},
+            {"v1.4.8", "白名单模式更懂系统：截图、蓝牙、文件选择等系统功能组件始终允许，不会被白名单拦下，也不用加进白名单。选择白名单应用时打开就能看到全部应用列表上下滑动勾选，搜索只是辅助。事件日志每次打开都稳定显示。监控端和被监控端都要更新到这一版（白名单放行系统组件在被监控端生效）。"},
             {"v1.4.7", "管控页界面整理：锁屏方式两个选项左右等宽、选中样子统一，白名单等开关不再贴着卡片边缘，说明文字行距更舒展。只需更新监控端，被监控端不用更新。"},
             {"v1.4.6", "远程息屏改成红色大按钮，点两下确认防误触，不用再输操作密码。按钮下可选择锁屏方式：第三方锁屏，或系统双击锁屏（自动回桌面、双击空白处避开图标，解锁和平时一样，需要平板先打开“双击空白处锁屏”）。小终端同步更快：孩子关掉应用回桌面，终端能更快跟上。红色按钮、点两下确认、终端提速只更新监控端即可；系统双击锁屏和回桌面同步需要被监控端也更新到这一版。"},
             {"v1.4.5", "远程息屏移到管控页最上面，单独一个大按钮，不用再翻到休息与专注里找。小终端推送更快：手机一收到设备状态变化就立刻发给终端，设置里的小终端发送状态能看到上次发送的触发原因和最近收到设备状态的时间，终端慢时能分清是手机没收到还是没发出去。只需更新监控端，被监控端不用更新（远程息屏本身仍需被监控端在 v1.4.4 以上）。"},

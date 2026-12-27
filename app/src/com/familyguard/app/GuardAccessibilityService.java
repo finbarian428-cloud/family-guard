@@ -1790,7 +1790,7 @@ public class GuardAccessibilityService extends AccessibilityService {
 
     /** 系统双击锁屏 (v1.4.6): go HOME, wait until the desktop is
      *  really foreground and stable, then double-tap a BLANK area
-     *  of it — 双击桌面空白处锁屏，点到图标就锁不了（还会把
+     *  of it — Guo: 双击桌面空白处锁屏，点到图标就锁不了（还会把
      *  应用打开）。The blank point is chosen from the launcher's
      *  own accessibility tree plus every floating/PiP window,
      *  scored by clearance from icon/widget bounds. If the
